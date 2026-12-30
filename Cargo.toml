@@ -3,6 +3,7 @@ members = [
   "crates/instep-core",
   "crates/instep-discover",
   "crates/instep-edit",
+  "crates/instep-store",
   "crates/instep-cli",
 ]
 resolver = "3"
@@ -19,6 +20,7 @@ clap = { version = "4", features = ["derive"] }
 instep-core = { path = "crates/instep-core" }
 instep-discover = { path = "crates/instep-discover" }
 instep-edit = { path = "crates/instep-edit" }
+instep-store = { path = "crates/instep-store" }
 jsonc-parser = { version = "0.35", features = ["serde", "cst"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

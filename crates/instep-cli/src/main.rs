@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,8 +24,14 @@ use instep_discover::{
     resolve_binary_in_path, verify_repo_local_gitignored,
 };
 use instep_edit::{
-    ApplyHooks, ApplyReport, EditError, RollbackReport, apply_plan, filter_noop_ops,
+    ApplyHooks, ApplyReport, EditError, RollbackReport, apply_plan,
+    ensure_not_mixed_state_non_slice, ensure_not_protected_target, filter_noop_ops,
     find_unfinished_tx, load_ledger, plan_paths_from_discover_options, resume_tx, rollback_tx,
+};
+use instep_store::{
+    GitRefTransition, InstepLock, LOCK_SCHEMA_V1, LockedSkill, SecurityDiffReport,
+    SecuritySeverity, StoreError, diff_skill_trees, hash_skill_tree, parse_lock, serialize_lock,
+    validate_commit_sha, validate_source_url, verify_tree_against_lock,
 };
 
 /// Inspect and align coding-agent setups across harnesses and machines.
@@ -72,6 +78,10 @@ enum Command {
     Apply(ApplyArgs),
     /// Roll back a recorded transaction by restoring pre-images and the prior ownership ledger.
     Rollback(RollbackArgs),
+    /// Pin or verify a staged skill tree in a deterministic `instep.lock/v1` lockfile.
+    Lock(LockArgs),
+    /// Review security risk diffs (`SEC-001..SEC-010`) between two staged skill revisions.
+    Update(UpdateArgs),
     /// Show Turn-0 startup weight breakdown by harness.
     Budget,
     /// Export a portable, `$HOME`-normalized `instep.receipt/v1` JSON snapshot.
@@ -161,6 +171,56 @@ struct RollbackArgs {
     state_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+struct LockArgs {
+    /// Path to the staged skill directory to hash or verify (confined, no symlinks).
+    skill_dir: PathBuf,
+    /// Logical skill name stored in `instep.lock`.
+    #[arg(long)]
+    name: String,
+    /// Upstream repository URL pinned in `instep.lock` (required when creating/updating a lock).
+    #[arg(long)]
+    source_url: Option<String>,
+    /// Upstream git commit SHA pinned in `instep.lock` (required when creating/updating a lock).
+    #[arg(long)]
+    commit: Option<String>,
+    /// Optional git ref (tag or branch) recorded alongside the commit SHA.
+    #[arg(long)]
+    git_ref: Option<String>,
+    /// Relative path to the skill inside the upstream repository (defaults to `.`).
+    #[arg(long)]
+    skill_path: Option<String>,
+    /// Write or update a deterministic `instep.lock/v1` file at this path.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Verify `skill_dir` strictly against an existing `instep.lock/v1` file instead of writing.
+    #[arg(long)]
+    verify: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// Run static security review (`SEC-001..SEC-010`) across two staged skill trees.
+    #[arg(long)]
+    review: bool,
+    /// Baseline (currently active) staged skill directory.
+    old_dir: PathBuf,
+    /// Candidate (updated) staged skill directory.
+    new_dir: PathBuf,
+    /// Optional git ref name to evaluate for `SEC-008` tag repointing.
+    #[arg(long)]
+    git_ref: Option<String>,
+    /// Previous commit SHA resolved by `--git-ref`.
+    #[arg(long)]
+    old_commit: Option<String>,
+    /// Candidate commit SHA resolved by `--git-ref`.
+    #[arg(long)]
+    new_commit: Option<String>,
+    /// Explicitly approve reported `MEDIUM+` security findings after review.
+    #[arg(long)]
+    approve: bool,
+}
+
 #[derive(Debug)]
 struct MissingInputError(String);
 
@@ -223,6 +283,10 @@ fn is_missing_input_error(err: &anyhow::Error) -> bool {
             || matches!(
                 cause.downcast_ref::<ManifestReadError>(),
                 Some(ManifestReadError::NotFound(_))
+            )
+            || matches!(
+                cause.downcast_ref::<StoreError>(),
+                Some(StoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound
             )
             || cause
                 .downcast_ref::<io::Error>()
@@ -302,6 +366,8 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         Command::Plan(args) => run_plan(cli, args, &mut stdout),
         Command::Apply(args) => run_apply(cli, args, &mut stdout),
         Command::Rollback(args) => run_rollback(cli, args, &mut stdout),
+        Command::Lock(args) => run_lock(cli, args, &mut stdout),
+        Command::Update(args) => run_update(cli, args, &mut stdout),
         Command::Budget => {
             let snapshot = discover_host(&build_options(cli)?)?;
             let report = diagnose(&snapshot);
@@ -447,6 +513,336 @@ fn run_rollback(cli: &Cli, args: &RollbackArgs, stdout: &mut impl Write) -> Resu
         render_rollback_report(&report, &options.home_dir, stdout)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn ensure_safe_lock_file_path(path: &Path, home: &Path) -> Result<PathBuf> {
+    let abs = absolutize_path(path)?;
+    ensure_not_protected_target(&abs, home)?;
+    ensure_not_mixed_state_non_slice(&abs, home)?;
+    Ok(abs)
+}
+
+fn run_lock_verify(
+    cli: &Cli,
+    args: &LockArgs,
+    verify_path: &Path,
+    home: &Path,
+    stdout: &mut impl Write,
+) -> Result<ExitCode> {
+    if args.out.is_some() {
+        bail!("--verify and --out cannot be combined");
+    }
+    let abs_lock = ensure_safe_lock_file_path(verify_path, home)?;
+    let raw = fs::read_to_string(&abs_lock)?;
+    let lock = parse_lock(&raw)?;
+    let Some(expected) = lock.skills.get(&args.name) else {
+        return Err(anyhow::Error::new(MissingInputError(format!(
+            "skill '{}' not found in lockfile {}",
+            args.name,
+            normalize_home_path(&abs_lock, home)
+        ))));
+    };
+    let snapshot = verify_tree_against_lock(&args.skill_dir, expected)?;
+    if cli.json {
+        let payload = serde_json::json!({
+            "verified": true,
+            "name": args.name,
+            "tree_digest": snapshot.tree_digest,
+            "disable_model_invocation": snapshot.disable_model_invocation,
+            "allowed_tools": snapshot.allowed_tools,
+            "description_bytes": snapshot.description_bytes,
+            "scripts": snapshot.scripts,
+        });
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
+    } else {
+        writeln!(
+            stdout,
+            "instep lock · verified '{}' · {} ({} script(s))",
+            args.name,
+            snapshot.tree_digest,
+            snapshot.scripts.len()
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        cur = parent;
+    }
+}
+
+fn ensure_out_outside_skill_dir(out_path: &Path, skill_dir: &Path) -> Result<()> {
+    let Ok(canon_skill) = fs::canonicalize(skill_dir) else {
+        return Ok(());
+    };
+    let resolved_out = canonicalize_deepest_existing(out_path);
+    if resolved_out == canon_skill || resolved_out.starts_with(&canon_skill) {
+        bail!(
+            "--out path must lie outside skill_dir so the lockfile does not invalidate the skill tree digest"
+        );
+    }
+    Ok(())
+}
+
+fn write_file_atomically(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("instep.lock");
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{pid}-{nanos}"));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("failed to replace {}", path.display()));
+    }
+    Ok(())
+}
+
+fn run_lock(cli: &Cli, args: &LockArgs, stdout: &mut impl Write) -> Result<ExitCode> {
+    let options = build_options(cli)?;
+    if args.name.trim().is_empty() {
+        bail!("--name must not be empty");
+    }
+
+    if let Some(verify_path) = &args.verify {
+        return run_lock_verify(cli, args, verify_path, &options.home_dir, stdout);
+    }
+
+    let source_url = args
+        .source_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--source-url is required unless --verify is passed"))?;
+    let commit = args
+        .commit
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--commit is required unless --verify is passed"))?;
+
+    validate_source_url(source_url)?;
+    validate_commit_sha(commit)?;
+
+    let abs_out = if let Some(out_path) = &args.out {
+        let abs = ensure_safe_lock_file_path(out_path, &options.home_dir)?;
+        ensure_out_outside_skill_dir(&abs, &args.skill_dir)?;
+        Some(abs)
+    } else {
+        None
+    };
+
+    let snapshot = hash_skill_tree(&args.skill_dir)?;
+    let skill_entry = LockedSkill {
+        source_url: source_url.to_owned(),
+        git_ref: args.git_ref.clone(),
+        commit: commit.to_owned(),
+        skill_path: args.skill_path.clone().unwrap_or_else(|| ".".to_owned()),
+        tree_digest: snapshot.tree_digest.clone(),
+        disable_model_invocation: snapshot.disable_model_invocation,
+        allowed_tools: snapshot.allowed_tools.clone(),
+        description_bytes: snapshot.description_bytes,
+        scripts: snapshot.scripts.clone(),
+    };
+
+    let mut lock = if let Some(abs_out) = &abs_out {
+        match fs::read_to_string(abs_out) {
+            Ok(raw) => parse_lock(&raw)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => InstepLock {
+                schema: LOCK_SCHEMA_V1.to_owned(),
+                skills: BTreeMap::new(),
+            },
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        InstepLock {
+            schema: LOCK_SCHEMA_V1.to_owned(),
+            skills: BTreeMap::new(),
+        }
+    };
+    lock.skills.insert(args.name.clone(), skill_entry);
+    let rendered = serialize_lock(&lock)?;
+
+    if let Some(abs_out) = &abs_out {
+        write_file_atomically(abs_out, &rendered)?;
+        if cli.json {
+            stdout.write_all(rendered.as_bytes())?;
+        } else {
+            writeln!(
+                stdout,
+                "instep lock · pinned '{}' -> {} ({} script(s)) · wrote {}",
+                args.name,
+                snapshot.tree_digest,
+                snapshot.scripts.len(),
+                normalize_home_path(abs_out, &options.home_dir)
+            )?;
+        }
+    } else if cli.json {
+        stdout.write_all(rendered.as_bytes())?;
+    } else {
+        writeln!(
+            stdout,
+            "instep lock · '{}' · {} ({} script(s))",
+            args.name,
+            snapshot.tree_digest,
+            snapshot.scripts.len()
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_update(cli: &Cli, args: &UpdateArgs, stdout: &mut impl Write) -> Result<ExitCode> {
+    if !args.review {
+        bail!("pass --review <old-dir> <new-dir> to run static security review");
+    }
+
+    let git_ref_change = match (&args.git_ref, &args.old_commit, &args.new_commit) {
+        (None, None, None) => None,
+        (Some(git_ref), Some(old_commit), Some(new_commit)) => Some(GitRefTransition {
+            git_ref: git_ref.clone(),
+            old_commit: old_commit.clone(),
+            new_commit: new_commit.clone(),
+        }),
+        _ => bail!("--git-ref, --old-commit, and --new-commit must be provided together"),
+    };
+
+    let report = diff_skill_trees(&args.old_dir, &args.new_dir, git_ref_change.as_ref())?;
+    let needs_approval = report.requires_approval();
+    let approved = !needs_approval || args.approve;
+
+    if cli.json {
+        let payload = serde_json::json!({
+            "old_digest": report.old_digest,
+            "new_digest": report.new_digest,
+            "changed": report.changed,
+            "requires_approval": needs_approval,
+            "approved": approved,
+            "findings": report.findings,
+        });
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
+    } else {
+        render_update_review(&report, approved, stdout)?;
+    }
+
+    if approved {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(2))
+    }
+}
+
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let hidden = matches!(
+            ch as u32,
+            0x202a..=0x202e | 0x2066..=0x2069 | 0x200e | 0x200f | 0x061c | 0x000e_0000..=0x000e_007f
+        );
+        if ch.is_control() || hidden {
+            for esc in ch.escape_unicode() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn render_update_review(
+    report: &SecurityDiffReport,
+    approved: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "instep update --review · changed: {} · findings: {}",
+        report.changed,
+        report.findings.len()
+    )?;
+    writeln!(out, "old: {}", report.old_digest)?;
+    writeln!(out, "new: {}", report.new_digest)?;
+    writeln!(out)?;
+
+    if report.findings.is_empty() {
+        writeln!(out, "SECURITY FINDINGS: none (clean update)")?;
+        return Ok(());
+    }
+
+    writeln!(out, "SECURITY FINDINGS ({})", report.findings.len())?;
+    for f in &report.findings {
+        let sev = match f.severity {
+            SecuritySeverity::Critical => "CRITICAL",
+            SecuritySeverity::High => "HIGH",
+            SecuritySeverity::Medium => "MEDIUM",
+        };
+        let path = f
+            .path
+            .as_deref()
+            .map_or_else(|| "<git-ref>".to_owned(), sanitize_terminal_text);
+        writeln!(
+            out,
+            "  {}  {:<8}  {path:?}  {} ({})",
+            f.rule.code(),
+            sev,
+            f.summary,
+            f.detail
+        )?;
+    }
+    writeln!(out)?;
+    if approved {
+        writeln!(out, "STATUS: approved via --approve")?;
+    } else if io::stdin().is_terminal() {
+        writeln!(
+            out,
+            "STATUS: blocked (re-run with --approve after reviewing findings)"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "STATUS: blocked (non-TTY session requires explicit --approve after review)"
+        )?;
+    }
+    Ok(())
 }
 
 fn load_manifest_slot(
