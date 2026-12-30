@@ -1,20 +1,28 @@
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use instep_core::{
-    CompareReport, EvidenceGrade, ExplainReport, HarnessId, RECEIPT_SCHEMA_V1, ReceiptV1,
-    RedactionMode, ScanReport, compare_receipts, diagnose, explain, receipt_v1_json_schema,
+    CompareReport, EvidenceGrade, ExplainReport, HarnessId, HostFacts, InterpolationVars,
+    LayerExplainReport, LayerKind, ManifestInput, RECEIPT_SCHEMA_V1, ReceiptV1, RedactionMode,
+    ScanReport, collect_referenced_bins, compare_receipts, diagnose, explain,
+    explain_layered_resource, parse_manifest_toml, receipt_v1_json_schema, resolve_layers,
     to_receipt,
 };
-use instep_discover::{DiscoverError, DiscoverOptions, discover_host};
+use instep_discover::{
+    DiscoverError, DiscoverOptions, ManifestReadError, detect_installed_harnesses,
+    detect_linux_distro, discover_host, normalize_home_path, read_manifest_file,
+    resolve_binary_in_path, verify_repo_local_gitignored,
+};
 
 /// Inspect and align coding-agent setups across harnesses and machines.
 #[derive(Debug, Parser)]
@@ -52,6 +60,8 @@ enum Command {
         #[arg(long)]
         harness: Option<HarnessId>,
     },
+    /// Explain how a manifest resource resolves across L0–L5 layers with taint and provenance.
+    Explain(ExplainArgs),
     /// Show Turn-0 startup weight breakdown by harness.
     Budget,
     /// Export a portable, `$HOME`-normalized `instep.receipt/v1` JSON snapshot.
@@ -77,6 +87,44 @@ enum Command {
         out: Option<PathBuf>,
     },
 }
+
+#[derive(Debug, Args)]
+struct ExplainArgs {
+    /// Resource identifier or typed query (`instruction:<id>`, `skill:<id>`, `mcp:<name>`, `compat:<harness>.<flag>`, `hands-off:<path>`).
+    resource: String,
+    /// Path to the base profile manifest (default: `${HOME}/.config/instep/profile.toml` if present).
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    /// Path to the local-private manifest (default: `${HOME}/.config/instep/local.toml` if present).
+    #[arg(long)]
+    local: Option<PathBuf>,
+    /// Path to the repository manifest (default: `${CWD}/.agents/manifest.toml` if present).
+    #[arg(long)]
+    repo_manifest: Option<PathBuf>,
+    /// Path to the gitignored repo-local manifest (default: `${CWD}/.agents/manifest.local.toml` if present).
+    #[arg(long)]
+    repo_local: Option<PathBuf>,
+    /// Active profile name evaluated by `when.profile` predicates.
+    #[arg(long)]
+    profile_name: Option<String>,
+    /// Active host role evaluated by `when.role` predicates (repeatable).
+    #[arg(long = "role")]
+    roles: Vec<String>,
+    /// Explicit binary override `name=path` for `${BIN:<name>}` interpolation (repeatable).
+    #[arg(long = "bin")]
+    bins: Vec<String>,
+}
+
+#[derive(Debug)]
+struct MissingInputError(String);
+
+impl fmt::Display for MissingInputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingInputError {}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliRedaction {
@@ -107,13 +155,16 @@ fn main() -> ExitCode {
 }
 
 fn is_missing_input_error(err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<DiscoverError>().is_some() {
-        return true;
-    }
     err.chain().any(|cause| {
-        cause
-            .downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+        cause.downcast_ref::<DiscoverError>().is_some()
+            || cause.downcast_ref::<MissingInputError>().is_some()
+            || matches!(
+                cause.downcast_ref::<ManifestReadError>(),
+                Some(ManifestReadError::NotFound(_))
+            )
+            || cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
     })
 }
 
@@ -185,6 +236,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+        Command::Explain(args) => run_explain(cli, args, &mut stdout),
         Command::Budget => {
             let snapshot = discover_host(&build_options(cli)?)?;
             let report = diagnose(&snapshot);
@@ -211,6 +263,341 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     }
 }
 
+fn run_explain(cli: &Cli, args: &ExplainArgs, stdout: &mut impl Write) -> Result<ExitCode> {
+    let options = build_options(cli)?;
+    let harnesses_installed = detect_installed_harnesses(&options)?;
+    let inputs = load_manifest_inputs(&options, args)?;
+    let facts = build_host_facts(&options, args, harnesses_installed);
+    let vars = build_interpolation_vars(cli, &options, args, &inputs)?;
+    let resolved = resolve_layers(&inputs, &facts, &vars)?;
+    let report = explain_layered_resource(&resolved, &args.resource);
+
+    if cli.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        render_layer_explain(&report, stdout)?;
+    }
+
+    if report.found {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn load_manifest_slot(
+    layer: LayerKind,
+    explicit: Option<&PathBuf>,
+    default_path: PathBuf,
+    home: &Path,
+) -> Result<Option<ManifestInput>> {
+    let (path, is_explicit) = match explicit {
+        Some(p) => (absolutize_path(p)?, true),
+        None => (default_path, false),
+    };
+    let raw = match read_manifest_file(&path, home) {
+        Ok(text) => text,
+        Err(ManifestReadError::NotFound(_)) if !is_explicit => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if layer == LayerKind::RepoLocal && !is_explicit {
+        verify_repo_local_gitignored(&path, home)?;
+    }
+    let label = normalize_home_path(&path, home);
+    let manifest = parse_manifest_toml(&raw, &label)?;
+    Ok(Some(ManifestInput {
+        layer,
+        label,
+        manifest,
+    }))
+}
+
+fn load_manifest_inputs(
+    options: &DiscoverOptions,
+    args: &ExplainArgs,
+) -> Result<Vec<ManifestInput>> {
+    let home = &options.home_dir;
+    let cwd = &options.cwd;
+    let slots = [
+        (
+            LayerKind::Base,
+            args.profile.as_ref(),
+            home.join(".config").join("instep").join("profile.toml"),
+        ),
+        (
+            LayerKind::LocalPrivate,
+            args.local.as_ref(),
+            home.join(".config").join("instep").join("local.toml"),
+        ),
+        (
+            LayerKind::Repo,
+            args.repo_manifest.as_ref(),
+            cwd.join(".agents").join("manifest.toml"),
+        ),
+        (
+            LayerKind::RepoLocal,
+            args.repo_local.as_ref(),
+            cwd.join(".agents").join("manifest.local.toml"),
+        ),
+    ];
+
+    let mut inputs = Vec::new();
+    for (layer, explicit, default_path) in slots {
+        if let Some(input) = load_manifest_slot(layer, explicit, default_path, home)? {
+            inputs.push(input);
+        }
+    }
+
+    if inputs.is_empty() {
+        return Err(anyhow::Error::new(MissingInputError(
+            "no manifest files found; pass --profile, --local, --repo-manifest, or --repo-local"
+                .to_owned(),
+        )));
+    }
+    Ok(inputs)
+}
+
+fn build_host_facts(
+    options: &DiscoverOptions,
+    args: &ExplainArgs,
+    harnesses_installed: BTreeSet<HarnessId>,
+) -> HostFacts {
+    let env_set: BTreeSet<String> = env::vars_os()
+        .filter_map(|(k, v)| (!v.is_empty()).then(|| k.into_string().ok()).flatten())
+        .collect();
+    HostFacts {
+        os: env::consts::OS.to_owned(),
+        arch: env::consts::ARCH.to_owned(),
+        distro: detect_linux_distro(),
+        host: options.host_id.clone(),
+        profile: args.profile_name.clone(),
+        roles: args.roles.iter().cloned().collect(),
+        harnesses_installed,
+        env_set,
+    }
+}
+
+fn parse_bin_overrides(entries: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut bins = BTreeMap::new();
+    for entry in entries {
+        let Some((name, path)) = entry.split_once('=') else {
+            bail!("invalid --bin '{entry}': expected '<name>=<path>'");
+        };
+        let valid_name = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !valid_name || path.is_empty() {
+            bail!("invalid --bin '{entry}': expected '<name>=<path>' with valid binary name");
+        }
+        bins.insert(name.to_owned(), path.replace('\\', "/"));
+    }
+    Ok(bins)
+}
+
+fn absolutize_path(path: &Path) -> Result<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(env::current_dir()
+        .context("could not determine current working directory")?
+        .join(path))
+}
+
+fn path_to_posix(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn infer_repo_root_from_manifest(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some(".agents") {
+        parent.parent().map(Path::to_path_buf)
+    } else if !parent.as_os_str().is_empty() {
+        Some(parent.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn build_interpolation_vars(
+    cli: &Cli,
+    options: &DiscoverOptions,
+    args: &ExplainArgs,
+    inputs: &[ManifestInput],
+) -> Result<InterpolationVars> {
+    let home = path_to_posix(&options.home_dir);
+    let custom_home = cli.home.is_some();
+
+    let xdg_dir = |var: &str, suffix: &str| {
+        if custom_home {
+            format!("{home}/{suffix}")
+        } else {
+            env_non_empty(var).map_or_else(|| format!("{home}/{suffix}"), |v| v.replace('\\', "/"))
+        }
+    };
+    let xdg_config_home = xdg_dir("XDG_CONFIG_HOME", ".config");
+    let xdg_data_home = xdg_dir("XDG_DATA_HOME", ".local/share");
+    let xdg_state_home = xdg_dir("XDG_STATE_HOME", ".local/state");
+    let xdg_cache_home = xdg_dir("XDG_CACHE_HOME", ".cache");
+
+    let profile_dir = match args.profile.as_deref() {
+        Some(p) => {
+            let abs = absolutize_path(p)?;
+            abs.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| format!("{xdg_config_home}/instep"), path_to_posix)
+        }
+        None => format!("{xdg_config_home}/instep"),
+    };
+    let local_dir = match args.local.as_deref() {
+        Some(p) => {
+            let abs = absolutize_path(p)?;
+            abs.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(
+                    || format!("{xdg_config_home}/instep/local"),
+                    |parent| {
+                        let parent_posix = path_to_posix(parent);
+                        if parent.file_name().and_then(|n| n.to_str()) == Some("local") {
+                            parent_posix
+                        } else {
+                            format!("{parent_posix}/local")
+                        }
+                    },
+                )
+        }
+        None => format!("{xdg_config_home}/instep/local"),
+    };
+
+    let has_repo_layer = inputs.iter().any(|i| i.layer.is_repo_scoped());
+    let repo_root = if cli.cwd.is_some() {
+        if same_directory(&options.cwd, &options.home_dir)
+            && !has_repo_layer
+            && !options.cwd.join(".git").exists()
+        {
+            None
+        } else {
+            Some(path_to_posix(&options.cwd))
+        }
+    } else if let Some(explicit_repo) = args.repo_manifest.as_ref().or(args.repo_local.as_ref()) {
+        let abs = absolutize_path(explicit_repo)?;
+        infer_repo_root_from_manifest(&abs).map(|p| path_to_posix(&p))
+    } else if has_repo_layer
+        || options.cwd.join(".git").exists()
+        || !same_directory(&options.cwd, &options.home_dir)
+    {
+        Some(path_to_posix(&options.cwd))
+    } else {
+        None
+    };
+
+    let mut bins = parse_bin_overrides(&args.bins)?;
+    if !custom_home {
+        let manifest_refs: Vec<_> = inputs.iter().map(|i| &i.manifest).collect();
+        let path_env = env::var_os("PATH");
+        for name in collect_referenced_bins(&manifest_refs) {
+            if !bins.contains_key(&name)
+                && let Some(found) =
+                    resolve_binary_in_path(&name, &options.home_dir, path_env.as_deref())
+            {
+                bins.insert(name, found);
+            }
+        }
+    }
+
+    Ok(InterpolationVars {
+        home,
+        xdg_config_home,
+        xdg_data_home,
+        xdg_state_home,
+        xdg_cache_home,
+        profile_dir,
+        local_dir,
+        repo_root,
+        bins,
+    })
+}
+
+fn render_layer_explain(report: &LayerExplainReport, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "instep explain · resource: {}", report.resource)?;
+    writeln!(out)?;
+
+    if report.found {
+        for (idx, item) in report.matches.iter().enumerate() {
+            if idx > 0 {
+                writeln!(out)?;
+            }
+            writeln!(out, "  MATCH    {} {}", item.kind, item.id)?;
+            writeln!(
+                out,
+                "  LAYER    L{} {}  [{}]",
+                item.winning_layer.rank(),
+                item.winning_layer,
+                item.taint
+            )?;
+            writeln!(out, "  SOURCE   {}", item.source_label)?;
+            writeln!(out, "  VALUE    {}", item.summary)?;
+            if item.shadowed.is_empty() {
+                writeln!(out, "  SHADOWED none")?;
+            } else {
+                writeln!(out, "  SHADOWED ({})", item.shadowed.len())?;
+                for prev in &item.shadowed {
+                    writeln!(
+                        out,
+                        "    - L{} {:<13} [{}]  {}  —  {}",
+                        prev.layer.rank(),
+                        prev.layer.as_str(),
+                        prev.taint,
+                        prev.source_label,
+                        prev.summary
+                    )?;
+                }
+            }
+        }
+    } else {
+        writeln!(out, "  STATUS   not found in resolved profile")?;
+    }
+
+    if !report.skipped_by_predicate.is_empty() {
+        writeln!(out)?;
+        writeln!(
+            out,
+            "SKIPPED BY PREDICATE ({})",
+            report.skipped_by_predicate.len()
+        )?;
+        for entry in &report.skipped_by_predicate {
+            writeln!(
+                out,
+                "  SKIP     L{} {:<13} [{}]  {} {}  ({})  —  {}",
+                entry.layer.rank(),
+                entry.layer.as_str(),
+                entry.taint,
+                entry.kind,
+                entry.resource,
+                entry.source_label,
+                entry.reason
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn load_receipt(path: &PathBuf) -> Result<ReceiptV1> {
     let raw =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -228,16 +615,20 @@ fn load_receipt(path: &PathBuf) -> Result<ReceiptV1> {
 
 fn build_options(cli: &Cli) -> Result<DiscoverOptions> {
     let custom_home = cli.home.is_some();
-    let home_dir = match &cli.home {
-        Some(path) => path.clone(),
-        None => env::var_os("HOME")
+    let home_dir = if let Some(path) = &cli.home {
+        absolutize_path(path)?
+    } else {
+        let raw = env::var_os("HOME")
             .or_else(|| env::var_os("USERPROFILE"))
             .map(PathBuf::from)
-            .context("could not determine HOME directory; pass --home <dir>")?,
+            .context("could not determine HOME directory; pass --home <dir>")?;
+        absolutize_path(&raw)?
     };
-    let cwd = match &cli.cwd {
-        Some(path) => path.clone(),
-        None => env::current_dir().context("could not determine current working directory")?,
+    let cwd = if let Some(path) = &cli.cwd {
+        absolutize_path(path)?
+    } else {
+        let raw = env::current_dir().context("could not determine current working directory")?;
+        absolutize_path(&raw)?
     };
     let host_id = cli.host_id.clone().unwrap_or_else(default_host_id);
     let opencode_disable_claude_skills = env::var("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS")

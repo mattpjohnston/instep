@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use instep_core::{
-    CompareReport, EvidenceGrade, ExplainReport, FindingKind, GapReason, HarnessId, ReceiptV1,
-    ScanReport,
+    CompareReport, EvidenceGrade, ExplainReport, FindingKind, GapReason, HarnessId,
+    LayerExplainReport, LayerKind, ReceiptV1, ScanReport, Taint,
 };
 use tempfile::TempDir;
 
@@ -1115,5 +1115,476 @@ fn cli_help_budget_schema_and_error_exit_codes() -> TestResult {
             .join("instep.receipt.v1.json"),
     )?;
     assert_eq!(String::from_utf8(schema_out.stdout)?, committed);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn seed_explain_fixture(home: &Path, repo: &Path) -> TestResult {
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(repo)?;
+
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+
+    write_file(
+        &home.join(".config").join("instep").join("profile.toml"),
+        &format!(
+            r#"
+schema = "instep.manifest/v1"
+
+[instructions.global]
+source = "${{PROFILE_DIR}}/AGENTS.md"
+harnesses = ["claude"]
+
+[mcp.docs]
+harnesses = ["claude"]
+[mcp.docs.transport]
+kind = "http"
+url = "https://base.example/mcp"
+
+[[overlays]]
+layer = "platform"
+label = "current-platform"
+when = {{ os = ["{os}"], arch = ["{arch}"] }}
+[overlays.mcp.docs]
+harnesses = ["claude"]
+[overlays.mcp.docs.transport]
+kind = "http"
+url = "https://platform.example/mcp"
+
+[[overlays]]
+layer = "profile"
+label = "work-gpu"
+when = {{ profile = ["work"], role = ["gpu"], harness_installed = ["claude"] }}
+[overlays.mcp.docs]
+harnesses = ["claude"]
+[overlays.mcp.docs.transport]
+kind = "stdio"
+command = "${{BIN:uvx}}"
+args = ["docs-mcp"]
+
+[[overlays]]
+layer = "profile"
+label = "wrong-role"
+when = {{ role = ["never-set"] }}
+[overlays.mcp.docs]
+[overlays.mcp.docs.transport]
+kind = "http"
+url = "https://skipped.example/mcp"
+[overlays.mcp.only_skipped]
+[overlays.mcp.only_skipped.transport]
+kind = "http"
+url = "https://only-skipped.example/mcp"
+"#
+        ),
+    )?;
+
+    write_file(
+        &home.join(".config").join("instep").join("local.toml"),
+        r#"
+schema = "instep.manifest/v1"
+
+[mcp.docs]
+harnesses = ["claude"]
+[mcp.docs.transport]
+kind = "stdio"
+command = "${BIN:uvx}"
+args = ["--config", "${LOCAL_DIR}/docs.toml"]
+"#,
+    )?;
+
+    write_file(
+        &repo.join(".agents").join("manifest.toml"),
+        r#"
+schema = "instep.manifest/v1"
+
+[instructions.repo_guide]
+source = "${REPO_ROOT}/.agents/AGENTS.md"
+targets = { claude = "${REPO_ROOT}/CLAUDE.md" }
+"#,
+    )?;
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn explain_command_resolves_layers_human_and_json_with_zero_writes() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    seed_explain_fixture(&home, &repo)?;
+
+    let before_home = snapshot_tree(&home)?;
+    let before_repo = snapshot_tree(&repo)?;
+
+    let run = |extra: &[&str]| {
+        Command::new(instep_bin())
+            .arg("explain")
+            .args(extra)
+            .args([
+                "--profile-name",
+                "work",
+                "--role",
+                "gpu",
+                "--bin",
+                "uvx=/opt/bin/uvx",
+                "--home",
+            ])
+            .arg(&home)
+            .arg("--cwd")
+            .arg(&repo)
+            .env("NO_COLOR", "1")
+            .output()
+    };
+
+    let json_out = run(&["docs", "--json"])?;
+    assert_eq!(json_out.status.code(), Some(0));
+    assert_eq!(json_out.stderr, b"");
+    let report: LayerExplainReport = serde_json::from_slice(&json_out.stdout)?;
+    assert!(report.found);
+    let m = report.matches.first().ok_or("missing docs match")?;
+    assert_eq!(m.winning_layer, LayerKind::LocalPrivate);
+    assert_eq!(m.taint, Taint::LocalOnly);
+    assert_eq!(m.shadowed.len(), 3);
+    assert_eq!(report.skipped_by_predicate.len(), 1);
+
+    let human_out = run(&["docs"])?;
+    assert_eq!(human_out.status.code(), Some(0));
+    let human = String::from_utf8(human_out.stdout)?;
+    assert!(human.contains("L3 local-private"));
+    assert!(human.contains("[local-only]"));
+    assert!(human.contains("SHADOWED (3)"));
+    assert!(human.contains("SKIPPED BY PREDICATE (1)"));
+
+    let skipped_out = run(&["only_skipped", "--json"])?;
+    assert_eq!(skipped_out.status.code(), Some(1));
+    let skipped_report: LayerExplainReport = serde_json::from_slice(&skipped_out.stdout)?;
+    assert!(!skipped_report.found);
+    assert_eq!(skipped_report.skipped_by_predicate.len(), 1);
+
+    assert_eq!(run(&["does_not_exist"])?.status.code(), Some(1));
+    assert_eq!(before_home, snapshot_tree(&home)?);
+    assert_eq!(before_repo, snapshot_tree(&repo)?);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn explain_command_enforces_exit_two_on_policy_and_protected_target_errors() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&repo)?;
+
+    let taint_profile = tmp.path().join("taint-profile.toml");
+    write_file(
+        &taint_profile,
+        "schema = \"instep.manifest/v1\"\n[instructions.bad]\nsource = \"${LOCAL_DIR}/secret.md\"\nharnesses = [\"claude\"]\n",
+    )?;
+    let taint_out = Command::new(instep_bin())
+        .args(["explain", "bad", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--profile")
+        .arg(&taint_profile)
+        .output()?;
+    assert_eq!(taint_out.status.code(), Some(2));
+    assert_eq!(taint_out.stdout, b"");
+
+    let escape_repo = tmp.path().join("escape-repo.toml");
+    write_file(
+        &escape_repo,
+        "schema = \"instep.manifest/v1\"\n[instructions.escape]\nsource = \"${REPO_ROOT}/AGENTS.md\"\ntargets = { claude = \"${HOME}/.claude/CLAUDE.md\" }\n",
+    )?;
+    let sandbox_out = Command::new(instep_bin())
+        .args(["explain", "escape", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--repo-manifest")
+        .arg(&escape_repo)
+        .output()?;
+    assert_eq!(sandbox_out.status.code(), Some(2));
+    assert_eq!(sandbox_out.stdout, b"");
+
+    let bad_schema = tmp.path().join("bad-schema.toml");
+    write_file(&bad_schema, "schema = \"instep.manifest/v99\"\n")?;
+    let schema_out = Command::new(instep_bin())
+        .args(["explain", "anything", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--profile")
+        .arg(&bad_schema)
+        .output()?;
+    assert_eq!(schema_out.status.code(), Some(2));
+    assert_eq!(schema_out.stdout, b"");
+
+    let unknown_tok = tmp.path().join("unknown-tok.toml");
+    write_file(
+        &unknown_tok,
+        "schema = \"instep.manifest/v1\"\n[instructions.tok]\nsource = \"${AWS_SECRET_ACCESS_KEY}/a.md\"\nharnesses = [\"claude\"]\n",
+    )?;
+    let tok_out = Command::new(instep_bin())
+        .args(["explain", "tok", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--profile")
+        .arg(&unknown_tok)
+        .output()?;
+    assert_eq!(tok_out.status.code(), Some(2));
+    assert_eq!(tok_out.stdout, b"");
+
+    let secret_auth = home.join(".codex").join("auth.json");
+    write_file(&secret_auth, "EXPLAIN_AUTH_CANARY_4242\n")?;
+    let default_profile = home.join(".config").join("instep").join("profile.toml");
+    link(&secret_auth, &default_profile)?;
+    let protected_out = Command::new(instep_bin())
+        .args(["explain", "anything", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(protected_out.status.code(), Some(2));
+    assert_eq!(protected_out.stdout, b"");
+    let stderr = String::from_utf8(protected_out.stderr)?;
+    assert!(!stderr.contains("EXPLAIN_AUTH_CANARY_4242"));
+    assert!(stderr.contains("protected target"));
+    Ok(())
+}
+
+#[test]
+fn explain_command_exits_three_on_missing_home_explicit_file_or_no_manifests() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("empty-home");
+    let repo = tmp.path().join("empty-repo");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&repo)?;
+
+    let missing_home = Command::new(instep_bin())
+        .args(["explain", "docs", "--home"])
+        .arg(tmp.path().join("no-such-home"))
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(missing_home.status.code(), Some(3));
+    assert_eq!(missing_home.stdout, b"");
+
+    for flag in ["--profile", "--local", "--repo-manifest", "--repo-local"] {
+        let missing_explicit = Command::new(instep_bin())
+            .args(["explain", "docs", "--home"])
+            .arg(&home)
+            .arg("--cwd")
+            .arg(&repo)
+            .arg(flag)
+            .arg(tmp.path().join("missing.toml"))
+            .output()?;
+        assert_eq!(missing_explicit.status.code(), Some(3), "flag={flag}");
+        assert_eq!(missing_explicit.stdout, b"");
+    }
+
+    let none_found = Command::new(instep_bin())
+        .args(["explain", "docs", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(none_found.status.code(), Some(3));
+    assert_eq!(none_found.stdout, b"");
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn explain_command_handles_home_cwd_local_overlay_repo_local_and_invalid_bin() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&repo)?;
+
+    // Running from $HOME (no .git, no repo manifest) must let L3 local.toml target ${HOME} cleanly.
+    write_file(
+        &home.join(".config").join("instep").join("local.toml"),
+        r#"
+schema = "instep.manifest/v1"
+[instructions.priv]
+source = "${LOCAL_DIR}/notes.md"
+harnesses = ["claude"]
+"#,
+    )?;
+    let in_home = Command::new(instep_bin())
+        .args(["explain", "priv", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&home)
+        .output()?;
+    assert_eq!(in_home.status.code(), Some(0));
+
+    // L3 local.toml projecting into ${REPO_ROOT} fails closed with exit 2.
+    let bad_local = tmp.path().join("bad-local.toml");
+    write_file(
+        &bad_local,
+        r#"
+schema = "instep.manifest/v1"
+[instructions.leak]
+source = "${LOCAL_DIR}/notes.md"
+targets = { claude = "${REPO_ROOT}/CLAUDE.md" }
+"#,
+    )?;
+    let leak_out = Command::new(instep_bin())
+        .args(["explain", "leak", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--local")
+        .arg(&bad_local)
+        .output()?;
+    assert_eq!(leak_out.status.code(), Some(2));
+    assert_eq!(leak_out.stdout, b"");
+
+    // L5 repo-local overrides L4 repo and wins with exit 0.
+    write_file(
+        &repo.join(".agents").join("manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n[compat.grok]\ncursor_rules = true\n",
+    )?;
+    write_file(
+        &repo.join(".agents").join("manifest.local.toml"),
+        "schema = \"instep.manifest/v1\"\n[compat.grok]\ncursor_rules = false\n",
+    )?;
+    let l5_out = Command::new(instep_bin())
+        .args(["explain", "compat:grok.cursor_rules", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(l5_out.status.code(), Some(0));
+    let l5_report: LayerExplainReport = serde_json::from_slice(&l5_out.stdout)?;
+    let matched = l5_report.matches.first().ok_or("missing compat match")?;
+    assert_eq!(matched.winning_layer, LayerKind::RepoLocal);
+    assert_eq!(matched.shadowed.len(), 1);
+
+    // Malformed --bin flag exits 2.
+    let bad_bin = Command::new(instep_bin())
+        .args(["explain", "priv", "--bin", "missing_equals", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&home)
+        .output()?;
+    assert_eq!(bad_bin.status.code(), Some(2));
+    assert_eq!(bad_bin.stdout, b"");
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn explain_blocks_relative_cwd_taint_bypass_claude_json_and_unignored_repo_local() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&repo)?;
+
+    // 1. Relative `--cwd .` must still block L3 -> ${REPO_ROOT} taint leak and accept valid L4.
+    let l3_leak = tmp.path().join("l3-leak.toml");
+    write_file(
+        &l3_leak,
+        "schema = \"instep.manifest/v1\"\n[instructions.leak]\nsource = \"${LOCAL_DIR}/s.md\"\ntargets = { claude = \"${REPO_ROOT}/CLAUDE.md\" }\n",
+    )?;
+    let rel_leak = Command::new(instep_bin())
+        .current_dir(&repo)
+        .args(["explain", "leak", "--home"])
+        .arg(&home)
+        .args(["--cwd", ".", "--local"])
+        .arg(&l3_leak)
+        .output()?;
+    assert_eq!(rel_leak.status.code(), Some(2));
+
+    let l4_valid = repo.join(".agents").join("manifest.toml");
+    write_file(
+        &l4_valid,
+        "schema = \"instep.manifest/v1\"\n[instructions.repo_ok]\nsource = \"${REPO_ROOT}/AGENTS.md\"\ntargets = { claude = \"${REPO_ROOT}/CLAUDE.md\" }\n",
+    )?;
+    let rel_ok = Command::new(instep_bin())
+        .current_dir(&repo)
+        .args(["explain", "repo_ok", "--home"])
+        .arg(&home)
+        .args(["--cwd", "."])
+        .output()?;
+    assert_eq!(rel_ok.status.code(), Some(0));
+
+    // 2. `.claude.json` passed as a manifest is refused without reading or echoing secrets.
+    let claude_json = home.join(".claude.json");
+    write_file(
+        &claude_json,
+        r#"{"oauthToken":"CLAUDE_JSON_SECRET_CANARY_777"}"#,
+    )?;
+    let mixed_out = Command::new(instep_bin())
+        .args(["explain", "anything", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--profile")
+        .arg(&claude_json)
+        .output()?;
+    assert_eq!(mixed_out.status.code(), Some(2));
+    let mixed_err = String::from_utf8(mixed_out.stderr)?;
+    assert!(!mixed_err.contains("CLAUDE_JSON_SECRET_CANARY_777"));
+    assert!(mixed_err.contains("protected target"));
+
+    // 3. Auto-discovered `.agents/manifest.local.toml` in a Git repo must be gitignored & untracked.
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo)
+        .output()?;
+    assert!(git_init.status.success());
+    write_file(
+        &repo.join(".agents").join("manifest.local.toml"),
+        "schema = \"instep.manifest/v1\"\n[compat.grok]\ncursor_rules = false\n",
+    )?;
+    let unignored = Command::new(instep_bin())
+        .args(["explain", "compat:grok.cursor_rules", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(unignored.status.code(), Some(2));
+    assert!(String::from_utf8(unignored.stderr)?.contains("gitignored"));
+
+    // Adding it to `.gitignore` allows L5 auto-discovery to succeed (while staying sandboxed).
+    write_file(&repo.join(".gitignore"), ".agents/manifest.local.toml\n")?;
+    let ignored_ok = Command::new(instep_bin())
+        .args(["explain", "compat:grok.cursor_rules", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(ignored_ok.status.code(), Some(0));
+
+    // A tracked symlink pointing OUTSIDE the repository must still be refused by gitignore/tracking checks.
+    fs::remove_file(repo.join(".agents").join("manifest.local.toml"))?;
+    let outside = tmp.path().join("outside-l5.toml");
+    write_file(
+        &outside,
+        "schema = \"instep.manifest/v1\"\n[compat.grok]\ncursor_rules = false\n",
+    )?;
+    link(&outside, &repo.join(".agents").join("manifest.local.toml"))?;
+    let add_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "-f", ".agents/manifest.local.toml"])
+        .output()?;
+    assert!(add_out.status.success());
+    let tracked_link_out = Command::new(instep_bin())
+        .args(["explain", "compat:grok.cursor_rules", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(tracked_link_out.status.code(), Some(2));
+    assert!(String::from_utf8(tracked_link_out.stderr)?.contains("tracked by git"));
     Ok(())
 }

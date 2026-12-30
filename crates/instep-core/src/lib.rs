@@ -1,11 +1,23 @@
 #![forbid(unsafe_code)]
 
+pub mod manifest;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
+
+pub use manifest::{
+    CompatRule, CompatSpec, ExplainedResource, HostFacts, InstructionRule, InterpolationVars,
+    LayerExplainReport, LayerKind, LayerProvenance, LoadedLayer, MANIFEST_SCHEMA_V1, ManifestError,
+    ManifestFile, ManifestInput, McpServerSpec, McpSpecTransport, OverlayBlock, Predicate,
+    PredicateLeaf, ProjectionMode, ResolvedCompatFlag, ResolvedHandsOff, ResolvedInstruction,
+    ResolvedMcpServer, ResolvedProfile, ResolvedSkillSource, ResourceKind, ShadowedEntry,
+    SkillOrigin, SkillSourceSpec, SkippedEntry, Taint, collect_referenced_bins, expand_tokens,
+    explain_layered_resource, parse_manifest_toml, resolve_layers,
+};
 
 /// Schema identifier for portable host receipts.
 pub const RECEIPT_SCHEMA_V1: &str = "instep.receipt/v1";

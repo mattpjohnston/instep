@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use instep_core::{
@@ -19,6 +22,22 @@ use toml_edit::DocumentMut;
 pub enum DiscoverError {
     #[error("home directory does not exist: {0}")]
     MissingHome(PathBuf),
+}
+
+/// Errors returned while safely reading a manifest file.
+#[derive(Debug, Error)]
+pub enum ManifestReadError {
+    #[error("manifest file not found: {0}")]
+    NotFound(PathBuf),
+
+    #[error("refused to read manifest {path}: resolves to protected target {resolved}")]
+    ProtectedTarget { path: String, resolved: String },
+
+    #[error("refused repo-local manifest {path}: {detail}")]
+    UntrackedRepoLocal { path: String, detail: String },
+
+    #[error("could not read manifest {path}: {message}")]
+    IoError { path: String, message: String },
 }
 
 /// Options controlling read-only discovery.
@@ -185,6 +204,220 @@ pub fn normalize_home_path(path: &Path, home: &Path) -> String {
     } else {
         path.to_string_lossy().replace('\\', "/")
     }
+}
+
+fn is_mixed_state_manifest_target(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(".claude.json"))
+}
+
+fn check_manifest_mixed_state(path: &Path, home: &Path) -> Result<(), ManifestReadError> {
+    let norm = normalize_home_path(path, home);
+    if is_mixed_state_manifest_target(path) {
+        return Err(ManifestReadError::ProtectedTarget {
+            path: norm.clone(),
+            resolved: norm,
+        });
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+        && let Ok(target) = fs::read_link(path)
+    {
+        let raw_target = if target.is_absolute() {
+            target
+        } else {
+            path.parent().map_or(target.clone(), |p| p.join(&target))
+        };
+        if is_mixed_state_manifest_target(&raw_target) {
+            return Err(ManifestReadError::ProtectedTarget {
+                path: norm,
+                resolved: normalize_home_path(&raw_target, home),
+            });
+        }
+    }
+    if let Ok(canonical) = fs::canonicalize(path)
+        && is_mixed_state_manifest_target(&canonical)
+    {
+        return Err(ManifestReadError::ProtectedTarget {
+            path: norm,
+            resolved: normalize_home_path(&canonical, home),
+        });
+    }
+    Ok(())
+}
+
+/// Read a manifest file strictly read-only, refusing direct or symlinked paths into protected
+/// credential stores or mixed native state files such as `.claude.json`.
+///
+/// # Errors
+///
+/// Returns [`ManifestReadError::NotFound`] if the file does not exist,
+/// [`ManifestReadError::ProtectedTarget`] if the path or symlink target is protected, or
+/// [`ManifestReadError::IoError`] for other filesystem read errors.
+pub fn read_manifest_file(path: &Path, home: &Path) -> Result<String, ManifestReadError> {
+    check_manifest_mixed_state(path, home)?;
+    match safe_read_to_string(path, home) {
+        SafeRead::Ok(text) => Ok(text),
+        SafeRead::Missing => Err(ManifestReadError::NotFound(path.to_path_buf())),
+        SafeRead::Protected { resolved } => Err(ManifestReadError::ProtectedTarget {
+            path: normalize_home_path(path, home),
+            resolved,
+        }),
+        SafeRead::IoError(message) => Err(ManifestReadError::IoError {
+            path: normalize_home_path(path, home),
+            message,
+        }),
+    }
+}
+
+fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = if start.is_dir() {
+        Some(start)
+    } else {
+        start.parent()
+    };
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Verify that an auto-discovered repository-local manifest is untracked and gitignored when it
+/// sits inside a Git repository.
+///
+/// # Errors
+///
+/// Returns [`ManifestReadError::UntrackedRepoLocal`] if the file is inside a Git repository and
+/// is tracked or not gitignored, or if Git status cannot be confirmed.
+pub fn verify_repo_local_gitignored(path: &Path, home: &Path) -> Result<(), ManifestReadError> {
+    // Do NOT canonicalize `path` itself before locating `.git`, or a tracked symlink pointing
+    // outside the repository would escape git tracking and gitignore verification.
+    let Some(git_root) = find_git_root(path) else {
+        return Ok(());
+    };
+    let rel = path.strip_prefix(&git_root).unwrap_or(path);
+    let norm = normalize_home_path(path, home);
+
+    let tracked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(rel)
+        .output();
+    match tracked {
+        Ok(out) if out.status.success() => {
+            return Err(ManifestReadError::UntrackedRepoLocal {
+                path: norm,
+                detail: "file is tracked by git; repo-local manifests must stay gitignored"
+                    .to_owned(),
+            });
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Err(ManifestReadError::UntrackedRepoLocal {
+                path: norm,
+                detail: format!("could not verify git tracking status: {err}"),
+            });
+        }
+    }
+
+    let ignored = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["check-ignore", "-q", "--"])
+        .arg(rel)
+        .output();
+    match ignored {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(_) => Err(ManifestReadError::UntrackedRepoLocal {
+            path: norm,
+            detail: "file is not gitignored; add it to .gitignore or .git/info/exclude".to_owned(),
+        }),
+        Err(err) => Err(ManifestReadError::UntrackedRepoLocal {
+            path: norm,
+            detail: format!("could not verify gitignore status: {err}"),
+        }),
+    }
+}
+
+/// Detect which supported harnesses have an existing, non-protected config directory under `options`.
+///
+/// # Errors
+///
+/// Returns [`DiscoverError::MissingHome`] if `options.home_dir` does not exist.
+pub fn detect_installed_harnesses(
+    options: &DiscoverOptions,
+) -> Result<BTreeSet<HarnessId>, DiscoverError> {
+    if !options.home_dir.is_dir() {
+        return Err(DiscoverError::MissingHome(options.home_dir.clone()));
+    }
+    let mut installed = BTreeSet::new();
+    for harness in HarnessId::ALL {
+        let root = harness_config_dir(options, harness);
+        if matches!(
+            check_path_safety(&root, &options.home_dir),
+            PathSafety::Clean { .. }
+        ) {
+            installed.insert(harness);
+        }
+    }
+    Ok(installed)
+}
+
+/// Detect the Linux distribution slug from `/etc/os-release` when running on Linux.
+#[must_use]
+pub fn detect_linux_distro() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string("/etc/os-release").ok()?;
+        for line in raw.lines() {
+            if let Some(val) = line.strip_prefix("ID=") {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_ascii_lowercase());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Resolve an executable binary name along `path_env` without opening protected credential paths.
+#[must_use]
+pub fn resolve_binary_in_path(name: &str, home: &Path, path_env: Option<&OsStr>) -> Option<String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let paths = path_env?;
+    for dir in std::env::split_paths(paths) {
+        let candidate = dir.join(name);
+        if !matches!(
+            check_path_safety(&candidate, home),
+            PathSafety::Clean { .. }
+        ) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        return Some(candidate.to_string_lossy().replace('\\', "/"));
+    }
+    None
 }
 
 fn is_protected_path(path: &Path) -> bool {
