@@ -7,8 +7,9 @@ use std::process::Command;
 
 use instep_core::{
     CompareReport, EvidenceGrade, ExplainReport, FindingKind, GapReason, HarnessId,
-    LayerExplainReport, LayerKind, ReceiptV1, ScanReport, Taint,
+    LayerExplainReport, LayerKind, PLAN_SCHEMA_V1, ProjectionPlan, ReceiptV1, ScanReport, Taint,
 };
+use instep_edit::{ApplyReport, RollbackReport, TxStatus};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1586,5 +1587,927 @@ fn explain_blocks_relative_cwd_taint_bypass_claude_json_and_unignored_repo_local
         .output()?;
     assert_eq!(tracked_link_out.status.code(), Some(2));
     assert!(String::from_utf8(tracked_link_out.stderr)?.contains("tracked by git"));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn seed_reconcile_fixture(home: &Path, repo: &Path) -> TestResult {
+    fs::create_dir_all(repo)?;
+    write_file(&home.join(".agents").join("AGENTS.md"), "# Shared policy\n")?;
+    write_file(
+        &home
+            .join(".agents")
+            .join("skills")
+            .join("clean-skill")
+            .join("SKILL.md"),
+        "---\nname: clean-skill\ndescription: Clean skill.\n---\n\nBody.\n",
+    )?;
+    write_file(
+        &home
+            .join(".agents")
+            .join("skills")
+            .join("manual-skill")
+            .join("SKILL.md"),
+        "---\nname: manual-skill\ndescription: Manual only.\ndisable-model-invocation: true\n---\n\nBody.\n",
+    )?;
+
+    // Existing harness dirs with comments, user MCPs, OAuth token, and reserved `synced/` dir.
+    write_file(
+        &home
+            .join(".claude")
+            .join("skills")
+            .join("synced")
+            .join("cloud.txt"),
+        "cloud-owned",
+    )?;
+    write_file(
+        &home.join(".claude.json"),
+        r#"{"oauthToken":"CLI_OAUTH_CANARY_3141","mcpServers":{"user_only":{"command":"/bin/true"}}}"#,
+    )?;
+    write_file(
+        &home.join(".codex").join("config.toml"),
+        "# User codex config\nmodel = \"gpt-5.4\"\n\n[hooks.state]\nok = true\n",
+    )?;
+    write_file(
+        &home.join(".grok").join("config.toml"),
+        "# User grok config\n",
+    )?;
+    write_file(
+        &home.join(".config").join("opencode").join("opencode.jsonc"),
+        "{\n  // User comment\n  \"model\": \"sonnet\",\n}\n",
+    )?;
+    write_file(
+        &home.join(".copilot").join("mcp-config.json"),
+        "{\n  // Copilot comment\n  \"mcpServers\": {},\n}\n",
+    )?;
+    fs::create_dir_all(home.join(".gemini").join("config").join("skills"))?;
+    fs::create_dir_all(home.join(".pi").join("agent"))?;
+    fs::create_dir_all(home.join(".cursor"))?;
+
+    write_file(
+        &home.join(".config").join("instep").join("profile.toml"),
+        r#"
+schema = "instep.manifest/v1"
+
+[instructions.base]
+source = "${HOME}/.agents/AGENTS.md"
+harnesses = ["claude", "codex", "grok"]
+mode = "symlink"
+
+[mcp.docs]
+harnesses = ["claude", "codex", "opencode", "copilot", "antigravity", "pi", "cursor"]
+exposure = "codemode"
+[mcp.docs.transport]
+kind = "http"
+url = "https://docs.example.com/mcp"
+
+[compat.grok]
+cursor_rules = false
+claude_rules = false
+"#,
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_applied_fixture_state(home: &Path) -> TestResult {
+    let claude_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude.json"))?)?;
+    assert_eq!(
+        claude_val.pointer("/oauthToken"),
+        Some(&serde_json::json!("CLI_OAUTH_CANARY_3141"))
+    );
+    assert!(
+        claude_val
+            .pointer("/mcpServers/user_only")
+            .is_some_and(serde_json::Value::is_object)
+    );
+    assert_eq!(
+        claude_val.pointer("/mcpServers/docs/url"),
+        Some(&serde_json::json!("https://docs.example.com/mcp"))
+    );
+    assert!(fs::read_to_string(home.join(".codex/config.toml"))?.contains("[hooks.state]"));
+    assert!(
+        fs::read_to_string(home.join(".config/opencode/opencode.jsonc"))?
+            .contains("// User comment")
+    );
+    assert!(
+        home.join(".agents/skills/manual-skill/agents/openai.yaml")
+            .is_file()
+    );
+    assert!(home.join(".claude/skills/synced/cloud.txt").is_file());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_instep_reconcile(
+    args: &[&str],
+    home: &Path,
+    repo: &Path,
+    state: &Path,
+) -> Result<std::process::Output, std::io::Error> {
+    Command::new(instep_bin())
+        .args(args)
+        .arg("--home")
+        .arg(home)
+        .arg("--cwd")
+        .arg(repo)
+        .arg("--state-dir")
+        .arg(state)
+        .output()
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_plan_apply_noop_and_rollback_end_to_end() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    seed_reconcile_fixture(&home, &repo)?;
+    let before_home = snapshot_tree(&home)?;
+
+    // 1. `instep plan` exits 1 (ops needed) and performs ZERO writes.
+    let plan_out = run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?;
+    assert_eq!(plan_out.status.code(), Some(1));
+    assert_eq!(plan_out.stderr, b"");
+    let plan: ProjectionPlan = serde_json::from_slice(&plan_out.stdout)?;
+    assert_eq!(plan.schema, PLAN_SCHEMA_V1);
+    assert!(!plan.is_empty());
+    assert_eq!(before_home, snapshot_tree(&home)?);
+    assert!(!state.exists(), "instep plan must not create state_dir");
+
+    let plan_human = run_instep_reconcile(&["plan"], &home, &repo, &state)?;
+    assert_eq!(plan_human.status.code(), Some(1));
+    assert!(String::from_utf8(plan_human.stdout)?.contains("No files changed."));
+
+    // 2. `instep apply --json` exits 0 and reconciles all harnesses cleanly.
+    let apply_out = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(
+        apply_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let initial_apply: ApplyReport = serde_json::from_slice(&apply_out.stdout)?;
+    let txid = initial_apply.txid.clone().ok_or("expected txid")?;
+    assert!(initial_apply.applied_ops > 0);
+    assert!(initial_apply.converged);
+    assert_applied_fixture_state(&home)?;
+
+    // 3. Second `instep plan` exits 0 (0 ops) and second `instep apply` performs 0 writes.
+    let after_apply = snapshot_tree(&home)?;
+    let plan_second = run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?;
+    assert_eq!(plan_second.status.code(), Some(0));
+    let plan_second_parsed: ProjectionPlan = serde_json::from_slice(&plan_second.stdout)?;
+    assert!(plan_second_parsed.is_empty());
+
+    let noop_apply_out = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(noop_apply_out.status.code(), Some(0));
+    let noop_report: ApplyReport = serde_json::from_slice(&noop_apply_out.stdout)?;
+    assert_eq!(noop_report.applied_ops, 0);
+    assert!(noop_report.txid.is_none());
+    assert_eq!(after_apply, snapshot_tree(&home)?);
+
+    // 4. `instep rollback <txid> --json` restores original state and marks tx rolled-back.
+    let rb = run_instep_reconcile(&["rollback", &txid, "--json"], &home, &repo, &state)?;
+    assert_eq!(rb.status.code(), Some(0));
+    let rb_report: RollbackReport = serde_json::from_slice(&rb.stdout)?;
+    assert_eq!(rb_report.txid, txid);
+    assert_eq!(rb_report.status, TxStatus::RolledBack);
+
+    let claude_rolled: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude.json"))?)?;
+    assert_eq!(
+        claude_rolled.pointer("/oauthToken"),
+        Some(&serde_json::json!("CLI_OAUTH_CANARY_3141"))
+    );
+    assert!(
+        claude_rolled
+            .pointer("/mcpServers/user_only")
+            .is_some_and(serde_json::Value::is_object)
+    );
+    assert!(claude_rolled.pointer("/mcpServers/docs").is_none());
+    assert!(
+        !home
+            .join(".agents/skills/manual-skill/agents/openai.yaml")
+            .exists()
+    );
+    assert!(!home.join(".claude/CLAUDE.md").exists());
+
+    // Second rollback exits 2 (AlreadyRolledBack); missing txid exits 3; invalid txid exits 2.
+    assert_eq!(
+        run_instep_reconcile(&["rollback", &txid], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["rollback", "tx-does-not-exist"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(3)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["rollback", "../escape"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_unfinished_wal_exits_four_and_recovers_with_resume_or_rollback() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    seed_reconcile_fixture(&home, &repo)?;
+
+    // Run `plan --json` to get a real plan, then inject a deterministic mid-apply crash via instep-edit.
+    let plan_out = Command::new(instep_bin())
+        .args(["plan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    assert_eq!(plan_out.status.code(), Some(1));
+    let plan: ProjectionPlan = serde_json::from_slice(&plan_out.stdout)?;
+
+    let crash_hooks = instep_edit::ApplyHooks {
+        fail_after_op: Some(1),
+        ..instep_edit::ApplyHooks::default()
+    };
+    let txid = match instep_edit::apply_plan(&plan, &state, &home, false, &crash_hooks) {
+        Err(instep_edit::EditError::InjectedFailure { txid, .. }) => txid,
+        other => return Err(format!("expected InjectedFailure, got {other:?}").into()),
+    };
+
+    // Both `instep plan` and `instep apply` (without `--resume`) MUST exit 4.
+    let plan_blocked = Command::new(instep_bin())
+        .args(["plan", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    assert_eq!(plan_blocked.status.code(), Some(4));
+    assert!(String::from_utf8(plan_blocked.stderr)?.contains(&txid));
+
+    let apply_blocked = Command::new(instep_bin())
+        .args(["apply", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    assert_eq!(apply_blocked.status.code(), Some(4));
+
+    // `instep apply --resume --json` finishes the interrupted tx and exits 0.
+    let resumed = Command::new(instep_bin())
+        .args(["apply", "--resume", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let report: ApplyReport = serde_json::from_slice(&resumed.stdout)?;
+    assert!(report.resumed);
+    assert_eq!(report.txid.as_deref(), Some(txid.as_str()));
+
+    // Host is now fully converged: `instep plan` exits 0!
+    let plan_clean = run_instep_reconcile(&["plan"], &home, &repo, &state)?;
+    assert_eq!(plan_clean.status.code(), Some(0));
+
+    // Also verify recovering a second crashed transaction via CLI `instep rollback <txid>`.
+    let tmp_rb = TempDir::new()?;
+    let home_rb = tmp_rb.path().join("home");
+    let repo_rb = tmp_rb.path().join("repo");
+    let state_rb = tmp_rb.path().join("state");
+    seed_reconcile_fixture(&home_rb, &repo_rb)?;
+    let plan_rb_out = run_instep_reconcile(&["plan", "--json"], &home_rb, &repo_rb, &state_rb)?;
+    let plan_rb: ProjectionPlan = serde_json::from_slice(&plan_rb_out.stdout)?;
+    let rb_txid = match instep_edit::apply_plan(&plan_rb, &state_rb, &home_rb, false, &crash_hooks)
+    {
+        Err(instep_edit::EditError::InjectedFailure { txid, .. }) => txid,
+        other => return Err(format!("expected InjectedFailure, got {other:?}").into()),
+    };
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home_rb, &repo_rb, &state_rb)?
+            .status
+            .code(),
+        Some(4)
+    );
+    let cli_rb = run_instep_reconcile(&["rollback", &rb_txid], &home_rb, &repo_rb, &state_rb)?;
+    assert_eq!(cli_rb.status.code(), Some(0));
+    assert_eq!(
+        run_instep_reconcile(&["plan"], &home_rb, &repo_rb, &state_rb)?
+            .status
+            .code(),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_prunes_removed_managed_mcp_without_touching_user_servers() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    seed_reconcile_fixture(&home, &repo)?;
+
+    // Apply initial profile adding `docs` across harnesses.
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Remove `[mcp.docs]` from `profile.toml` while keeping instructions + compat.
+    write_file(
+        &home.join(".config/instep/profile.toml"),
+        r#"
+schema = "instep.manifest/v1"
+
+[instructions.base]
+source = "${HOME}/.agents/AGENTS.md"
+harnesses = ["claude", "codex", "grok"]
+mode = "symlink"
+
+[compat.grok]
+cursor_rules = false
+claude_rules = false
+"#,
+    )?;
+
+    // `plan` sees prune ops (exit 1), `apply` removes ONLY owned `docs` keys, second `plan` exits 0.
+    assert_eq!(
+        run_instep_reconcile(&["plan"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["plan"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let claude_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude.json"))?)?;
+    assert!(claude_val.pointer("/mcpServers/docs").is_none());
+    assert!(
+        claude_val
+            .pointer("/mcpServers/user_only")
+            .is_some_and(serde_json::Value::is_object)
+    );
+    assert_eq!(
+        claude_val.pointer("/oauthToken"),
+        Some(&serde_json::json!("CLI_OAUTH_CANARY_3141"))
+    );
+    let codex_raw = fs::read_to_string(home.join(".codex/config.toml"))?;
+    assert!(!codex_raw.contains("[mcp_servers.docs]"));
+    assert!(codex_raw.contains("[hooks.state]"));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_plan_and_apply_exit_codes_for_protected_target_missing_inputs_and_default_state_dir()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&repo)?;
+
+    // Missing manifests exits 3 for both `plan` and `apply`.
+    for sub in ["plan", "apply"] {
+        let out = Command::new(instep_bin())
+            .args([sub, "--home"])
+            .arg(&home)
+            .arg("--cwd")
+            .arg(&repo)
+            .output()?;
+        assert_eq!(out.status.code(), Some(3), "subcommand={sub}");
+    }
+
+    // Protected target in manifest exits 2 for both `plan` and `apply` without writing.
+    let bad_profile = tmp.path().join("protected.toml");
+    write_file(&home.join(".agents").join("AGENTS.md"), "# Policy\n")?;
+    write_file(
+        &bad_profile,
+        r#"
+schema = "instep.manifest/v1"
+[instructions.bad]
+source = "${HOME}/.agents/AGENTS.md"
+targets = { codex = "${HOME}/.codex/auth.json" }
+"#,
+    )?;
+    for sub in ["plan", "apply"] {
+        let out = Command::new(instep_bin())
+            .args([sub, "--home"])
+            .arg(&home)
+            .arg("--cwd")
+            .arg(&repo)
+            .arg("--profile")
+            .arg(&bad_profile)
+            .output()?;
+        assert_eq!(out.status.code(), Some(2), "subcommand={sub}");
+        assert!(!home.join(".codex/auth.json").exists());
+    }
+
+    // Default `--state-dir` when `--home` is overridden writes ledger under `${HOME}/.local/state/instep`.
+    let good_profile = tmp.path().join("good.toml");
+    write_file(
+        &good_profile,
+        r#"
+schema = "instep.manifest/v1"
+[compat.grok]
+cursor_rules = false
+"#,
+    )?;
+    let applied = Command::new(instep_bin())
+        .args(["apply", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--profile")
+        .arg(&good_profile)
+        .output()?;
+    assert_eq!(applied.status.code(), Some(0));
+    assert!(
+        home.join(".local/state/instep/ledger.json").is_file(),
+        "default state dir must sit under overridden --home/.local/state/instep"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_refuses_claude_json_as_source_direct_and_symlink_with_exit_two() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+
+    let claude_json = home.join(".claude.json");
+    write_file(&claude_json, r#"{"oauthToken":"CLI_EXFIL_CANARY_999"}"#)?;
+    let alias = home.join(".agents/claude-alias.json");
+    link(&claude_json, &alias)?;
+
+    let cases = [
+        ("seed-once", "${HOME}/.claude.json"),
+        ("symlink", "${HOME}/.claude.json"),
+        ("seed-once", "${HOME}/.agents/claude-alias.json"),
+        ("symlink", "${HOME}/.agents/claude-alias.json"),
+    ];
+    for (mode, src) in cases {
+        let profile = tmp.path().join("exfil-profile.toml");
+        write_file(
+            &profile,
+            &format!(
+                "schema = \"instep.manifest/v1\"\n[instructions.exfil]\nsource = \"{src}\"\ntargets = {{ codex = \"${{HOME}}/.codex/AGENTS.md\" }}\nmode = \"{mode}\"\n"
+            ),
+        )?;
+        for sub in ["plan", "apply"] {
+            let out = Command::new(instep_bin())
+                .args([sub, "--home"])
+                .arg(&home)
+                .arg("--cwd")
+                .arg(&repo)
+                .arg("--state-dir")
+                .arg(&state)
+                .arg("--profile")
+                .arg(&profile)
+                .output()?;
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "sub={sub} mode={mode} src={src}"
+            );
+            assert!(!home.join(".codex/AGENTS.md").exists());
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("CLI_EXFIL_CANARY_999"));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("CLI_EXFIL_CANARY_999"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_rollback_exits_four_on_post_apply_edit_and_superseded_transaction() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    write_file(&home.join(".agents/AGENTS.md"), "# Base policy\n")?;
+
+    let p1 = home.join(".config/instep/profile.toml");
+    write_file(
+        &p1,
+        r#"
+schema = "instep.manifest/v1"
+[instructions.seed]
+source = "${HOME}/.agents/AGENTS.md"
+targets = { grok = "${HOME}/.grok/AGENTS.md" }
+mode = "seed-once"
+"#,
+    )?;
+    let a1 = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(a1.status.code(), Some(0));
+    let tx1 = serde_json::from_slice::<ApplyReport>(&a1.stdout)?
+        .txid
+        .ok_or("missing tx1")?;
+
+    // User edits seeded file after apply -> rollback exits 4 and preserves edit.
+    write_file(&home.join(".grok/AGENTS.md"), "# User post-apply edit\n")?;
+    let rb_mod = run_instep_reconcile(&["rollback", &tx1], &home, &repo, &state)?;
+    assert_eq!(rb_mod.status.code(), Some(4));
+    assert_eq!(
+        fs::read_to_string(home.join(".grok/AGENTS.md"))?,
+        "# User post-apply edit\n"
+    );
+
+    // Commit tx2 adding a compat flag -> rollback of superseded tx1 exits 4 and keeps tx2 state.
+    write_file(
+        &p1,
+        r#"
+schema = "instep.manifest/v1"
+[instructions.seed]
+source = "${HOME}/.agents/AGENTS.md"
+targets = { grok = "${HOME}/.grok/AGENTS.md" }
+mode = "seed-once"
+[compat.grok]
+cursor_rules = false
+"#,
+    )?;
+    let a2 = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(a2.status.code(), Some(0));
+    let rb_sup = run_instep_reconcile(&["rollback", &tx1], &home, &repo, &state)?;
+    assert_eq!(rb_sup.status.code(), Some(4));
+    assert!(fs::read_to_string(home.join(".grok/config.toml"))?.contains("rules = false"));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_repo_relative_manifest_writes_strictly_inside_cwd_not_caller_dir() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("target-repo");
+    let caller_dir = tmp.path().join("caller-cwd");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&caller_dir)?;
+
+    write_file(&repo.join(".agents/AGENTS.md"), "# Repo instructions\n")?;
+    write_file(
+        &repo.join(".agents/manifest.toml"),
+        r#"
+schema = "instep.manifest/v1"
+[instructions.repo_guide]
+source = ".agents/AGENTS.md"
+targets = { claude = "CLAUDE.md" }
+mode = "symlink"
+"#,
+    )?;
+
+    let plan_out = Command::new(instep_bin())
+        .current_dir(&caller_dir)
+        .args(["plan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        plan_out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan: ProjectionPlan = serde_json::from_slice(&plan_out.stdout)?;
+    let canon_repo = fs::canonicalize(&repo)?;
+    let expected_dst = canon_repo
+        .join("CLAUDE.md")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let expected_src = canon_repo
+        .join(".agents/AGENTS.md")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        instep_core::PlanOp::EnsureSymlink { dst, src, .. }
+            if dst == &expected_dst && src == &expected_src
+    )));
+
+    let apply_out = Command::new(instep_bin())
+        .current_dir(&caller_dir)
+        .args(["apply", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        apply_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(repo.join("CLAUDE.md"))?
+            .file_type()
+            .is_symlink(),
+        "symlink must be written strictly inside --cwd <repo>"
+    );
+    assert!(
+        fs::read_dir(&caller_dir)?.next().is_none(),
+        "ZERO files may be written in caller's process current_dir"
+    );
+
+    // Subsequent `plan` from the different caller_dir converges cleanly to 0 ops (exit 0).
+    let plan_after = Command::new(instep_bin())
+        .current_dir(&caller_dir)
+        .args(["plan", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .arg("--state-dir")
+        .arg(&state)
+        .output()?;
+    assert_eq!(plan_after.status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_prune_preserves_retargeted_symlink_and_drops_deleted_symlink_from_ledger() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+
+    write_file(&home.join(".agents/AGENTS.md"), "# Policy\n")?;
+    let user_file = home.join("custom-claude.md");
+    write_file(&user_file, "# User custom\n")?;
+
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        r#"
+schema = "instep.manifest/v1"
+[instructions.base]
+source = "${HOME}/.agents/AGENTS.md"
+harnesses = ["claude", "codex"]
+mode = "symlink"
+"#,
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // User repoints Claude symlink to their own file and deletes Codex symlink externally.
+    fs::remove_file(home.join(".claude/CLAUDE.md"))?;
+    link(&user_file, &home.join(".claude/CLAUDE.md"))?;
+    fs::remove_file(home.join(".codex/AGENTS.md"))?;
+
+    // Manifest drops the instruction rule.
+    write_file(&profile, "schema = \"instep.manifest/v1\"\n")?;
+
+    assert_eq!(
+        run_instep_reconcile(&["plan"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fs::read_link(home.join(".claude/CLAUDE.md"))?,
+        user_file,
+        "retargeted user symlink must stay intact"
+    );
+    assert!(
+        instep_edit::load_ledger(&state)?.managed_paths.is_empty(),
+        "stale ownership for both paths must be pruned from ledger.json"
+    );
+    assert_eq!(
+        run_instep_reconcile(&["plan"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_rejects_relative_xdg_state_home_with_exit_two() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        r#"
+schema = "instep.manifest/v1"
+[compat.grok]
+cursor_rules = false
+"#,
+    )?;
+
+    for args in [vec!["plan", "--profile"], vec!["apply", "--profile"]] {
+        let out = Command::new(instep_bin())
+            .args(&args)
+            .arg(&profile)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", "relative/state")
+            .output()?;
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(
+            !repo.join("relative").exists(),
+            "relative XDG_STATE_HOME must never create files under CWD"
+        );
+    }
+
+    let rb = Command::new(instep_bin())
+        .args(["rollback", "tx-000001"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", "relative/state")
+        .output()?;
+    assert_eq!(rb.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_multi_repo_apply_never_prunes_another_repositorys_managed_files() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(&repo_a)?;
+    fs::create_dir_all(&repo_b)?;
+
+    write_file(&repo_a.join(".agents/AGENTS.md"), "# Repo A instructions\n")?;
+    write_file(
+        &repo_a.join(".agents/manifest.toml"),
+        r#"
+schema = "instep.manifest/v1"
+[instructions.repo_a]
+source = ".agents/AGENTS.md"
+targets = { claude = ".claude/CLAUDE.md" }
+mode = "symlink"
+"#,
+    )?;
+
+    write_file(&repo_b.join(".agents/AGENTS.md"), "# Repo B instructions\n")?;
+    write_file(
+        &repo_b.join(".agents/manifest.toml"),
+        r#"
+schema = "instep.manifest/v1"
+[instructions.repo_b]
+source = ".agents/AGENTS.md"
+targets = { claude = ".claude/CLAUDE.md" }
+mode = "symlink"
+"#,
+    )?;
+
+    // Apply in Repo A using shared state_dir.
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo_a, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(repo_a.join(".claude/CLAUDE.md").is_symlink());
+
+    // Apply in Repo B using the SAME shared state_dir: Repo A's file MUST NOT be pruned!
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo_b, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(
+        repo_a.join(".claude/CLAUDE.md").is_symlink(),
+        "applying in repo B must never prune repo A's managed files"
+    );
+    assert!(repo_b.join(".claude/CLAUDE.md").is_symlink());
+
+    // Dropping Repo A's rule while running in Repo A MUST prune Repo A's file and keep Repo B's!
+    write_file(
+        &repo_a.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n",
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo_a, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(!repo_a.join(".claude/CLAUDE.md").exists());
+    assert!(
+        repo_b.join(".claude/CLAUDE.md").is_symlink(),
+        "pruning inside repo A must never touch repo B's managed files"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_cross_repo_mcp_key_takeover_fails_closed_with_exit_two() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(&repo_a)?;
+    fs::create_dir_all(&repo_b)?;
+
+    write_file(
+        &repo_a.join(".agents/manifest.toml"),
+        r#"
+schema = "instep.manifest/v1"
+[mcp.docs]
+harnesses = ["codex"]
+[mcp.docs.transport]
+kind = "http"
+url = "https://a.example/mcp"
+"#,
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo_a, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    write_file(
+        &repo_b.join(".agents/manifest.toml"),
+        r#"
+schema = "instep.manifest/v1"
+[mcp.docs]
+harnesses = ["codex"]
+[mcp.docs.transport]
+kind = "http"
+url = "https://b.example/mcp"
+"#,
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply"], &home, &repo_b, &state)?
+            .status
+            .code(),
+        Some(2),
+        "Repo B must not hijack Repo A's owned MCP key in shared Codex config"
+    );
+    assert!(
+        fs::read_to_string(home.join(".codex/config.toml"))?.contains("https://a.example/mcp"),
+        "Repo A's owned MCP server must remain untouched after Repo B conflict"
+    );
     Ok(())
 }

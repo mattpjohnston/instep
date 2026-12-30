@@ -2,6 +2,7 @@
 members = [
   "crates/instep-core",
   "crates/instep-discover",
+  "crates/instep-edit",
   "crates/instep-cli",
 ]
 resolver = "3"
@@ -17,10 +18,12 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 instep-core = { path = "crates/instep-core" }
 instep-discover = { path = "crates/instep-discover" }
-jsonc-parser = { version = "0.35", features = ["serde"] }
+instep-edit = { path = "crates/instep-edit" }
+jsonc-parser = { version = "0.35", features = ["serde", "cst"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 toml_edit = { version = "0.25", features = ["serde"] }

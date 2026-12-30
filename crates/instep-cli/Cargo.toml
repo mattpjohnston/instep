@@ -18,6 +18,7 @@ anyhow.workspace = true
 clap.workspace = true
 instep-core.workspace = true
 instep-discover.workspace = true
+instep-edit.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

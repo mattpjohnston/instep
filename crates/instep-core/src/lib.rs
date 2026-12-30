@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod manifest;
+pub mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,6 +18,11 @@ pub use manifest::{
     ResolvedMcpServer, ResolvedProfile, ResolvedSkillSource, ResourceKind, ShadowedEntry,
     SkillOrigin, SkillSourceSpec, SkippedEntry, Taint, collect_referenced_bins, expand_tokens,
     explain_layered_resource, parse_manifest_toml, resolve_layers,
+};
+pub use plan::{
+    LEDGER_SCHEMA_V1, OwnedKind, OwnedPath, OwnershipLedger, PLAN_SCHEMA_V1, PlanOp, PlanPaths,
+    PlanSkip, ProjectionPlan, TX_SCHEMA_V1, build_plan, compat_ledger_key, is_absolute_plan_path,
+    is_reserved_skill_path, mcp_ledger_key, normalize_plan_path,
 };
 
 /// Schema identifier for portable host receipts.

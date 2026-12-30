@@ -1,0 +1,22 @@
+[package]
+name = "instep-edit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Comment-preserving structural edits, WAL transactions, and CAS guards for Instep"
+
+[lints]
+workspace = true
+
+[dependencies]
+instep-core.workspace = true
+instep-discover.workspace = true
+jsonc-parser.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true

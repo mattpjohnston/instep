@@ -13,15 +13,19 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use instep_core::{
     CompareReport, EvidenceGrade, ExplainReport, HarnessId, HostFacts, InterpolationVars,
-    LayerExplainReport, LayerKind, ManifestInput, RECEIPT_SCHEMA_V1, ReceiptV1, RedactionMode,
-    ScanReport, collect_referenced_bins, compare_receipts, diagnose, explain,
-    explain_layered_resource, parse_manifest_toml, receipt_v1_json_schema, resolve_layers,
-    to_receipt,
+    LayerExplainReport, LayerKind, ManifestInput, PlanOp, ProjectionPlan, RECEIPT_SCHEMA_V1,
+    ReceiptV1, RedactionMode, ScanReport, build_plan, collect_referenced_bins, compare_receipts,
+    diagnose, explain, explain_layered_resource, parse_manifest_toml, receipt_v1_json_schema,
+    resolve_layers, to_receipt,
 };
 use instep_discover::{
     DiscoverError, DiscoverOptions, ManifestReadError, detect_installed_harnesses,
     detect_linux_distro, discover_host, normalize_home_path, read_manifest_file,
     resolve_binary_in_path, verify_repo_local_gitignored,
+};
+use instep_edit::{
+    ApplyHooks, ApplyReport, EditError, RollbackReport, apply_plan, filter_noop_ops,
+    find_unfinished_tx, load_ledger, plan_paths_from_discover_options, resume_tx, rollback_tx,
 };
 
 /// Inspect and align coding-agent setups across harnesses and machines.
@@ -62,6 +66,12 @@ enum Command {
     },
     /// Explain how a manifest resource resolves across L0–L5 layers with taint and provenance.
     Explain(ExplainArgs),
+    /// Preview exact filesystem and config edits needed to reconcile resolved layers (read-only).
+    Plan(PlanArgs),
+    /// Reconcile resolved layers atomically via write-ahead journal and CAS guards.
+    Apply(ApplyArgs),
+    /// Roll back a recorded transaction by restoring pre-images and the prior ownership ledger.
+    Rollback(RollbackArgs),
     /// Show Turn-0 startup weight breakdown by harness.
     Budget,
     /// Export a portable, `$HOME`-normalized `instep.receipt/v1` JSON snapshot.
@@ -89,9 +99,7 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
-struct ExplainArgs {
-    /// Resource identifier or typed query (`instruction:<id>`, `skill:<id>`, `mcp:<name>`, `compat:<harness>.<flag>`, `hands-off:<path>`).
-    resource: String,
+struct ManifestArgs {
     /// Path to the base profile manifest (default: `${HOME}/.config/instep/profile.toml` if present).
     #[arg(long)]
     profile: Option<PathBuf>,
@@ -113,6 +121,44 @@ struct ExplainArgs {
     /// Explicit binary override `name=path` for `${BIN:<name>}` interpolation (repeatable).
     #[arg(long = "bin")]
     bins: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct ExplainArgs {
+    /// Resource identifier or typed query (`instruction:<id>`, `skill:<id>`, `mcp:<name>`, `compat:<harness>.<flag>`, `hands-off:<path>`).
+    resource: String,
+    #[command(flatten)]
+    manifest: ManifestArgs,
+}
+
+#[derive(Debug, Args)]
+struct PlanArgs {
+    #[command(flatten)]
+    manifest: ManifestArgs,
+    /// Directory storing the ownership ledger and WAL journals (default: `${XDG_STATE_HOME}/instep`).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ApplyArgs {
+    #[command(flatten)]
+    manifest: ManifestArgs,
+    /// Resume an unfinished transaction journal instead of starting a new apply.
+    #[arg(long)]
+    resume: bool,
+    /// Directory storing the ownership ledger and WAL journals (default: `${XDG_STATE_HOME}/instep`).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RollbackArgs {
+    /// Transaction identifier recorded under `<state-dir>/tx/<txid>.json`.
+    txid: String,
+    /// Directory storing the ownership ledger and WAL journals (default: `${XDG_STATE_HOME}/instep`).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -146,12 +192,28 @@ fn main() -> ExitCode {
     match run(&cli) {
         Ok(code) => code,
         Err(err) => {
-            let code = if is_missing_input_error(&err) { 3 } else { 2 };
+            let code = exit_code_for_error(&err);
             let mut stderr = io::stderr().lock();
             let _ = writeln!(stderr, "error: {err:#}");
             ExitCode::from(code)
         }
     }
+}
+
+fn exit_code_for_error(err: &anyhow::Error) -> u8 {
+    for cause in err.chain() {
+        if let Some(edit_err) = cause.downcast_ref::<EditError>() {
+            return match edit_err {
+                EditError::UnfinishedTransaction { .. }
+                | EditError::ConcurrentModification { .. }
+                | EditError::PostApplyModified { .. }
+                | EditError::SupersededTransaction { .. } => 4,
+                EditError::TransactionNotFound { .. } | EditError::MissingSource { .. } => 3,
+                _ => 2,
+            };
+        }
+    }
+    if is_missing_input_error(err) { 3 } else { 2 }
 }
 
 fn is_missing_input_error(err: &anyhow::Error) -> bool {
@@ -237,6 +299,9 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             }
         }
         Command::Explain(args) => run_explain(cli, args, &mut stdout),
+        Command::Plan(args) => run_plan(cli, args, &mut stdout),
+        Command::Apply(args) => run_apply(cli, args, &mut stdout),
+        Command::Rollback(args) => run_rollback(cli, args, &mut stdout),
         Command::Budget => {
             let snapshot = discover_host(&build_options(cli)?)?;
             let report = diagnose(&snapshot);
@@ -266,9 +331,9 @@ fn run(cli: &Cli) -> Result<ExitCode> {
 fn run_explain(cli: &Cli, args: &ExplainArgs, stdout: &mut impl Write) -> Result<ExitCode> {
     let options = build_options(cli)?;
     let harnesses_installed = detect_installed_harnesses(&options)?;
-    let inputs = load_manifest_inputs(&options, args)?;
-    let facts = build_host_facts(&options, args, harnesses_installed);
-    let vars = build_interpolation_vars(cli, &options, args, &inputs)?;
+    let inputs = load_manifest_inputs(&options, &args.manifest)?;
+    let facts = build_host_facts(&options, &args.manifest, harnesses_installed);
+    let vars = build_interpolation_vars(cli, &options, &args.manifest, &inputs)?;
     let resolved = resolve_layers(&inputs, &facts, &vars)?;
     let report = explain_layered_resource(&resolved, &args.resource);
 
@@ -283,6 +348,105 @@ fn run_explain(cli: &Cli, args: &ExplainArgs, stdout: &mut impl Write) -> Result
     } else {
         Ok(ExitCode::from(1))
     }
+}
+
+fn resolve_state_dir(cli: &Cli, explicit: Option<&PathBuf>, home_dir: &Path) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return absolutize_path(dir);
+    }
+    if cli.home.is_some() {
+        return Ok(home_dir.join(".local").join("state").join("instep"));
+    }
+    if let Some(xdg) = env_non_empty("XDG_STATE_HOME") {
+        let xdg_path = PathBuf::from(&xdg);
+        if !xdg_path.is_absolute() {
+            return Err(EditError::RelativePathNotAllowed { path: xdg }.into());
+        }
+        return Ok(xdg_path.join("instep"));
+    }
+    Ok(home_dir.join(".local").join("state").join("instep"))
+}
+
+fn build_filtered_plan(
+    cli: &Cli,
+    options: &DiscoverOptions,
+    manifest: &ManifestArgs,
+    state_dir: &Path,
+) -> Result<ProjectionPlan> {
+    let snapshot = discover_host(options)?;
+    let harnesses_installed: BTreeSet<HarnessId> = snapshot
+        .harnesses
+        .iter()
+        .filter(|h| h.detected)
+        .map(|h| h.harness)
+        .collect();
+    let inputs = load_manifest_inputs(options, manifest)?;
+    let facts = build_host_facts(options, manifest, harnesses_installed);
+    let vars = build_interpolation_vars(cli, options, manifest, &inputs)?;
+    let resolved = resolve_layers(&inputs, &facts, &vars)?;
+    let ledger = load_ledger(state_dir)?;
+    let mut plan_paths = plan_paths_from_discover_options(options);
+    plan_paths.repo_root = vars.repo_root;
+    let raw_plan = build_plan(&resolved, &snapshot, &ledger, &plan_paths);
+    Ok(filter_noop_ops(&raw_plan, &options.home_dir)?)
+}
+
+fn run_plan(cli: &Cli, args: &PlanArgs, stdout: &mut impl Write) -> Result<ExitCode> {
+    let options = build_options(cli)?;
+    let state_dir = resolve_state_dir(cli, args.state_dir.as_ref(), &options.home_dir)?;
+    if let Some(txid) = find_unfinished_tx(&state_dir)? {
+        return Err(EditError::UnfinishedTransaction { txid }.into());
+    }
+    let plan = build_filtered_plan(cli, &options, &args.manifest, &state_dir)?;
+
+    if cli.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&plan)?)?;
+    } else {
+        render_plan(&plan, &options.home_dir, stdout)?;
+    }
+
+    if plan.is_empty() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn run_apply(cli: &Cli, args: &ApplyArgs, stdout: &mut impl Write) -> Result<ExitCode> {
+    let options = build_options(cli)?;
+    let state_dir = resolve_state_dir(cli, args.state_dir.as_ref(), &options.home_dir)?;
+    let hooks = ApplyHooks::default();
+
+    let report = if let Some(txid) = find_unfinished_tx(&state_dir)? {
+        if args.resume {
+            resume_tx(&state_dir, &txid, &options.home_dir, &hooks)?
+        } else {
+            return Err(EditError::UnfinishedTransaction { txid }.into());
+        }
+    } else {
+        let plan = build_filtered_plan(cli, &options, &args.manifest, &state_dir)?;
+        apply_plan(&plan, &state_dir, &options.home_dir, false, &hooks)?
+    };
+
+    if cli.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        render_apply_report(&report, stdout)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_rollback(cli: &Cli, args: &RollbackArgs, stdout: &mut impl Write) -> Result<ExitCode> {
+    let options = build_options(cli)?;
+    let state_dir = resolve_state_dir(cli, args.state_dir.as_ref(), &options.home_dir)?;
+    let report = rollback_tx(&state_dir, &args.txid, &options.home_dir)?;
+
+    if cli.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        render_rollback_report(&report, &options.home_dir, stdout)?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn load_manifest_slot(
@@ -314,7 +478,7 @@ fn load_manifest_slot(
 
 fn load_manifest_inputs(
     options: &DiscoverOptions,
-    args: &ExplainArgs,
+    args: &ManifestArgs,
 ) -> Result<Vec<ManifestInput>> {
     let home = &options.home_dir;
     let cwd = &options.cwd;
@@ -359,7 +523,7 @@ fn load_manifest_inputs(
 
 fn build_host_facts(
     options: &DiscoverOptions,
-    args: &ExplainArgs,
+    args: &ManifestArgs,
     harnesses_installed: BTreeSet<HarnessId>,
 ) -> HostFacts {
     let env_set: BTreeSet<String> = env::vars_os()
@@ -438,7 +602,7 @@ fn infer_repo_root_from_manifest(path: &Path) -> Option<PathBuf> {
 fn build_interpolation_vars(
     cli: &Cli,
     options: &DiscoverOptions,
-    args: &ExplainArgs,
+    args: &ManifestArgs,
     inputs: &[ManifestInput],
 ) -> Result<InterpolationVars> {
     let home = path_to_posix(&options.home_dir);
@@ -532,6 +696,166 @@ fn build_interpolation_vars(
         repo_root,
         bins,
     })
+}
+
+fn render_plan(plan: &ProjectionPlan, home: &Path, out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "instep plan · schema: {} · mode: read-only",
+        plan.schema
+    )?;
+    writeln!(out)?;
+
+    if plan.ops.is_empty() {
+        writeln!(out, "PLAN: already converged (0 ops)")?;
+    } else {
+        writeln!(out, "PLANNED OPS ({})", plan.ops.len())?;
+        for op in &plan.ops {
+            let (tag, detail) = format_plan_op(op, home);
+            writeln!(out, "  {tag:<9} {detail}")?;
+        }
+    }
+
+    if !plan.skips.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "SKIPPED ({})", plan.skips.len())?;
+        for skip in &plan.skips {
+            let dst = normalize_home_path(Path::new(&skip.dst), home);
+            writeln!(out, "  SKIP      {dst} — {}", skip.reason)?;
+        }
+    }
+
+    writeln!(out)?;
+    writeln!(out, "No files changed.")?;
+    Ok(())
+}
+
+fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
+    let norm = |p: &str| normalize_home_path(Path::new(p), home);
+    match op {
+        PlanOp::EnsureSymlink { dst, src, .. } => {
+            ("SYMLINK", format!("{} -> {}", norm(dst), norm(src)))
+        }
+        PlanOp::SeedOnceFile { dst, src, .. } => {
+            ("SEED", format!("{} <- {}", norm(dst), norm(src)))
+        }
+        PlanOp::WriteCodexManualSidecar {
+            skill_name, dst, ..
+        } => ("SIDECAR", format!("{} ({skill_name})", norm(dst))),
+        PlanOp::TomlSetMcp {
+            file,
+            harness,
+            server_name,
+            ..
+        } => (
+            "TOML-SET",
+            format!("{} [mcp_servers.{server_name}] ({harness})", norm(file)),
+        ),
+        PlanOp::TomlRemoveMcp {
+            file,
+            harness,
+            server_name,
+        } => (
+            "TOML-DEL",
+            format!("{} [mcp_servers.{server_name}] ({harness})", norm(file)),
+        ),
+        PlanOp::TomlSetCompat {
+            file,
+            harness,
+            flag,
+            enabled,
+        } => (
+            "COMPAT",
+            format!("{} {flag}={enabled} ({harness})", norm(file)),
+        ),
+        PlanOp::JsoncSetMcp {
+            file,
+            harness,
+            server_name,
+            ..
+        } => (
+            "JSONC-SET",
+            format!("{} mcp.{server_name} ({harness})", norm(file)),
+        ),
+        PlanOp::JsoncRemoveMcp {
+            file,
+            harness,
+            server_name,
+            ..
+        } => (
+            "JSONC-DEL",
+            format!("{} mcp.{server_name} ({harness})", norm(file)),
+        ),
+        PlanOp::JsonKeySliceSetMcp {
+            file,
+            harness,
+            server_name,
+            require_cas,
+            ..
+        } => {
+            let cas = if *require_cas { " [CAS]" } else { "" };
+            (
+                "JSON-SET",
+                format!("{} mcpServers.{server_name} ({harness}){cas}", norm(file)),
+            )
+        }
+        PlanOp::JsonKeySliceRemoveMcp {
+            file,
+            harness,
+            server_name,
+            require_cas,
+        } => {
+            let cas = if *require_cas { " [CAS]" } else { "" };
+            (
+                "JSON-DEL",
+                format!("{} mcpServers.{server_name} ({harness}){cas}", norm(file)),
+            )
+        }
+        PlanOp::RemoveManagedPath { dst, reason } => ("PRUNE", format!("{} — {reason}", norm(dst))),
+    }
+}
+
+fn render_apply_report(report: &ApplyReport, out: &mut impl Write) -> io::Result<()> {
+    if let Some(txid) = &report.txid {
+        let mode = if report.resumed { "resumed" } else { "applied" };
+        writeln!(
+            out,
+            "instep apply · tx: {txid} · {mode} {} op(s)",
+            report.applied_ops
+        )?;
+        writeln!(out, "rollback: instep rollback {txid}")?;
+    } else {
+        writeln!(out, "instep apply · already converged (0 ops, 0 writes)")?;
+    }
+    if !report.skipped.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "SKIPPED ({})", report.skipped.len())?;
+        for skip in &report.skipped {
+            writeln!(out, "  SKIP      {} — {}", skip.dst, skip.reason)?;
+        }
+    }
+    Ok(())
+}
+
+fn render_rollback_report(
+    report: &RollbackReport,
+    home: &Path,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "instep rollback · tx: {} · restored {} path(s)",
+        report.txid,
+        report.restored_paths.len()
+    )?;
+    for path in &report.restored_paths {
+        writeln!(
+            out,
+            "  RESTORE   {}",
+            normalize_home_path(Path::new(path), home)
+        )?;
+    }
+    Ok(())
 }
 
 fn render_layer_explain(report: &LayerExplainReport, out: &mut impl Write) -> io::Result<()> {
