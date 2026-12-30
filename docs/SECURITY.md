@@ -5,12 +5,12 @@ Instep inspects—and in later milestones projects—instructions, skills, MCP s
 ## In-scope threats and boundaries
 
 ### 1. Credential and secret isolation
-- Instep never reads, copies, hashes, logs, or syncs credential stores (`auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, `.env*`, keychains).
-- Mixed native state files (such as `~/.claude.json`) are parsed through a strict non-secret key allowlist.
-- Receipts (`instep.receipt/v1`) normalize `$HOME` paths, exclude usernames by default in `--redact public` mode, and never emit raw environment values, bearer tokens, or custom HTTP header values.
+- Instep actively refuses to open or traverse protected credential files and directories (`auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, any `.env*` file including `.envrc`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`, `*.pem`, `*.key`, `*.p12`, `*.pfx`), both directly and through symlinks, reporting `ProtectedPathRedirect` with `GapReason::ProtectedTarget`. OS keychains, browser profiles, SQLite session histories, and reserved directories (`~/.claude/skills/synced/`) sit outside M0's discovery allowlist and are never queried.
+- Mixed native JSON state files (such as `~/.claude.json`) are parsed via streaming allowlist deserialization (`serde_json::from_reader` + `serde::de::IgnoredAny`) without building a DOM or retaining unrelated keys, command values, URLs, or headers. TOML and JSONC configs retain only MCP server names, transport/enabled flags, and `[compat.*]` booleans.
+- Receipts (`instep.receipt/v1`) normalize `$HOME` paths, never emit raw environment values, bearer tokens, URLs, or command strings, use bounded surface categories in gaps, and in `--redact public` mode redact host IDs, dedicated/missing skill names, MCP server names, non-standard external paths, and gap details.
 
 ### 2. Default read-only safety
-- `instep scan`, `why`, `budget`, `receipt`, `diff`, and `schema` perform zero filesystem writes, zero network calls, and execute zero untrusted skill scripts, hooks, or MCP servers.
+- `instep scan`, `why`, `budget`, `diff`, and stdout `receipt`/`schema` perform zero filesystem writes, zero network calls, and execute zero untrusted skill scripts, hooks, or MCP servers. Passing `--out <path>` to `receipt` or `schema` writes only the requested output file.
 - Any native probe that initializes vendor auth/extension loaders (such as `codex debug prompt-input`) or spawns a trusted stdio MCP server for `tools/list` runs only behind an explicit opt-in flag (`--probe-native` / `--probe-mcp`) with hard timeouts and process-group/JobObject cleanup.
 - The MCP probe client never implements or emits `tools/call`, `resources/read`, or `prompts/get`.
 
@@ -36,8 +36,8 @@ Instep inspects—and in later milestones projects—instructions, skills, MCP s
 ## Supply-chain hygiene in this repository
 
 - `#![forbid(unsafe_code)]` across the Rust workspace.
-- Locked dependency resolution (`--locked`), strict `clippy::pedantic -D warnings`, and `deny.toml` banning wildcard versions, yanked crates, and unknown registries.
-- CI runs offline with `persist-credentials: false`.
+- Locked dependency resolution (`--locked`), strict `clippy::pedantic -D warnings`, and `deny.toml` banning wildcard versions, yanked crates, and unknown registries (checked via `cargo-deny` when installed).
+- Dependencies are pinned via `Cargo.lock` (`--locked`); once crates are cached, the test suite (`cargo test --locked --workspace`) makes zero network calls during execution and works with `--offline`. GitHub Actions checks out with `persist-credentials: false` and installs `shellcheck` during runner setup before running `./scripts/check`.
 
 ## Reporting
 

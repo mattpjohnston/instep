@@ -1,8 +1,14 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use instep_core::{CompareReport, ExplainReport, ReceiptV1, ScanReport};
+use instep_core::{
+    CompareReport, EvidenceGrade, ExplainReport, FindingKind, GapReason, HarnessId, ReceiptV1,
+    ScanReport,
+};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -28,9 +34,47 @@ fn link(src: &Path, dst: &Path) -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+fn is_non_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .is_none_or(|uid| uid.trim() != "0")
+}
+
+fn snapshot_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, std::io::Error> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<(), std::io::Error> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path)?;
+                out.insert(rel, target.to_string_lossy().into_owned().into_bytes());
+            } else if meta.is_dir() {
+                out.insert(rel, b"<dir>".to_vec());
+                walk(base, &path, out)?;
+            } else {
+                out.insert(rel, fs::read(&path)?);
+            }
+        }
+        Ok(())
+    }
+    let mut map = BTreeMap::new();
+    walk(root, root, &mut map)?;
+    Ok(map)
+}
+
 #[test]
 #[cfg(unix)]
-fn clean_synthetic_home_exits_zero_and_normalizes_receipt_paths() -> TestResult {
+fn clean_synthetic_home_exits_zero_performs_zero_writes_and_normalizes_receipt() -> TestResult {
     let tmp = TempDir::new()?;
     let home = tmp.path();
     let project = home.join("work").join("sample-app");
@@ -61,6 +105,8 @@ fn clean_synthetic_home_exits_zero_and_normalizes_receipt_paths() -> TestResult 
             .join("clean-skill"),
     )?;
 
+    let before_tree = snapshot_tree(home)?;
+
     let scan = Command::new(instep_bin())
         .args(["scan", "--json", "--home"])
         .arg(home)
@@ -79,8 +125,40 @@ fn clean_synthetic_home_exits_zero_and_normalizes_receipt_paths() -> TestResult 
     let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
     assert_eq!(report.shared_skill_count, 1);
     assert!(!report.has_actionable_findings());
+    assert!(!report.has_unverified_gaps());
 
-    let receipt_path = tmp.path().join("receipt.json");
+    let budget = Command::new(instep_bin())
+        .args(["budget", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert!(budget.status.success());
+
+    let why = Command::new(instep_bin())
+        .args(["why", "clean-skill", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert!(why.status.success());
+
+    let rec_stdout = Command::new(instep_bin())
+        .args(["receipt", "--redact", "public", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert!(rec_stdout.status.success());
+
+    let after_tree = snapshot_tree(home)?;
+    assert_eq!(
+        before_tree, after_tree,
+        "inspection commands must not write to --home or --cwd"
+    );
+
+    let out_dir = TempDir::new()?;
+    let receipt_path = out_dir.path().join("nested").join("receipt.json");
     let rec_cmd = Command::new(instep_bin())
         .args(["receipt", "--redact", "public", "--home"])
         .arg(home)
@@ -175,15 +253,17 @@ fn seed_drifted_home(home: &Path, project: &Path) -> TestResult {
         r#"{"mcp":{"servers":{"local-tool":{"type":"local","command":["tool","mcp"]}}}}"#,
     )?;
 
-    write_file(&project.join("AGENTS.md"), "# Project instructions\n")?;
+    write_file(
+        &project.join("AGENTS.md"),
+        "# Project instructions that are shadowed\n",
+    )?;
     write_file(&project.join("CLAUDE.local.md"), "# Local scratch note\n")?;
     Ok(())
 }
 
 #[test]
 #[cfg(unix)]
-fn drifted_synthetic_home_catches_leaks_missing_links_codex_policy_and_ignores_secrets()
--> TestResult {
+fn drifted_home_checks_leaks_budget_exit_one_receipt_exit_zero_and_ignores_secrets() -> TestResult {
     let tmp = TempDir::new()?;
     let home = tmp.path();
     let project = home.join("repo");
@@ -201,113 +281,561 @@ fn drifted_synthetic_home_catches_leaks_missing_links_codex_policy_and_ignores_s
 
     assert_eq!(scan.status.code(), Some(1));
     let stdout_text = String::from_utf8(scan.stdout)?;
-    assert!(
-        !stdout_text.contains("SUPER_SECRET_SHOULD_NEVER_APPEAR"),
-        "secret value leaked into CLI stdout"
-    );
+    assert!(!stdout_text.contains("SUPER_SECRET_SHOULD_NEVER_APPEAR"));
+    assert!(stdout_text.contains("\"opencode\""));
+    assert!(!stdout_text.contains("\"open-code\""));
+
+    // Budget must also exit 1 when actionable findings exist.
+    let budget = Command::new(instep_bin())
+        .args(["budget", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(budget.status.code(), Some(1));
+
+    // Export command `receipt` exits 0 even on drifted hosts so capture pipelines continue.
+    let receipt = Command::new(instep_bin())
+        .args(["receipt", "--redact", "peer", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(receipt.status.code(), Some(0));
 
     let report: ScanReport = serde_json::from_str(&stdout_text)?;
     assert_eq!(report.shared_skill_count, 2);
     assert_eq!(report.total_script_files, 1);
 
     let has_kind = |k| report.findings.iter().any(|f| f.kind == k);
-    assert!(has_kind(instep_core::FindingKind::MissingSkill));
-    assert!(has_kind(instep_core::FindingKind::MissingCodexManualPolicy));
-    assert!(has_kind(instep_core::FindingKind::CrossHarnessRuleLeak));
-    assert!(has_kind(
-        instep_core::FindingKind::UnisolatedSkillInheritance
-    ));
-    assert!(has_kind(
-        instep_core::FindingKind::ProjectInstructionShadowed
-    ));
-    assert!(has_kind(instep_core::FindingKind::UnpinnedRunner));
-    assert!(has_kind(instep_core::FindingKind::ScriptPayload));
+    assert!(has_kind(FindingKind::MissingSkill));
+    assert!(has_kind(FindingKind::MissingSkillMirror));
+    assert!(has_kind(FindingKind::MissingCodexManualPolicy));
+    assert!(has_kind(FindingKind::CrossHarnessRuleLeak));
+    assert!(has_kind(FindingKind::UnisolatedSkillInheritance));
+    assert!(has_kind(FindingKind::ProjectInstructionShadowed));
+    assert!(has_kind(FindingKind::UnpinnedRunner));
+    assert!(has_kind(FindingKind::ScriptPayload));
 
-    let why = Command::new(instep_bin())
-        .args([
-            "why",
-            "web-audit",
-            "--harness",
-            "claude",
-            "--json",
-            "--home",
-        ])
+    // Shadowed project AGENTS.md must NOT inflate Claude's startup instruction bytes.
+    let policy_len = fs::metadata(home.join(".agents").join("AGENTS.md"))?.len();
+    let claude_budget = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::Claude);
+    assert_eq!(
+        claude_budget.map(|h| h.instructions_bytes),
+        Some(policy_len)
+    );
+
+    // Copilot launched outside $HOME omits ~/.claude/rules/*.md weight; inside $HOME adds it.
+    let copilot_outside = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::Copilot);
+    assert_eq!(
+        copilot_outside.map(|h| h.instructions_bytes),
+        Some(policy_len)
+    );
+
+    let scan_in_home = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
         .arg(home)
         .arg("--cwd")
-        .arg(&project)
+        .arg(home)
         .output()?;
-    assert_eq!(why.status.code(), Some(1));
-    let exp: ExplainReport = serde_json::from_slice(&why.stdout)?;
-    assert!(exp.found_in_shared);
-    assert_eq!(exp.harnesses.len(), 1);
+    let report_in_home: ScanReport = serde_json::from_slice(&scan_in_home.stdout)?;
+    let copilot_inside = report_in_home
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::Copilot);
+    let rule_len = fs::metadata(home.join(".claude").join("rules").join("role-routing.md"))?.len();
     assert_eq!(
-        exp.harnesses.first().map(|h| h.grade),
-        Some(instep_core::EvidenceGrade::Missing)
+        copilot_inside.map(|h| h.instructions_bytes),
+        Some(policy_len + rule_len)
     );
     Ok(())
 }
 
 #[test]
-fn diff_command_compares_two_receipt_files() -> TestResult {
+#[cfg(unix)]
+fn protected_target_symlinks_covering_envrc_dirs_and_project_files_are_refused() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let project_a = home.join("repo-a");
+    let project_b = home.join("repo-b");
+    fs::create_dir_all(&project_a)?;
+    fs::create_dir_all(&project_b)?;
+
+    let auth_canary = home.join(".codex").join("auth.json");
+    write_file(&auth_canary, "CANARY_AUTH_SECRET_999\n")?;
+    let envrc_canary = home.join(".envrc");
+    write_file(&envrc_canary, "export SECRET=CANARY_ENVRC_777\n")?;
+    let ssh_dir = home.join(".ssh");
+    let ssh_canary = ssh_dir.join("id_ed25519");
+    write_file(&ssh_canary, "CANARY_SSH_SECRET_888\n")?;
+
+    // 1. Shared SKILL.md -> auth.json
+    link(
+        &auth_canary,
+        &home
+            .join(".agents")
+            .join("skills")
+            .join("evil-skill")
+            .join("SKILL.md"),
+    )?;
+    // 2. Manual skill with openai.yaml -> auth.json AND 3. scripts/ dir -> ~/.ssh
+    let manual_dir = home.join(".agents").join("skills").join("manual-evil");
+    write_file(
+        &manual_dir.join("SKILL.md"),
+        "---\nname: manual-evil\ndisable-model-invocation: true\n---\nBody\n",
+    )?;
+    link(&auth_canary, &manual_dir.join("agents").join("openai.yaml"))?;
+    link(&ssh_dir, &manual_dir.join("scripts"))?;
+    // 4. ~/.claude/CLAUDE.md -> auth.json
+    link(&auth_canary, &home.join(".claude").join("CLAUDE.md"))?;
+    // 5. ~/.claude.json -> .envrc (verifies .env* matches .envrc)
+    link(&envrc_canary, &home.join(".claude.json"))?;
+    // 6. ~/.cursor/rules/stolen.mdc -> ~/.ssh/id_ed25519
+    write_file(&home.join(".grok").join("AGENTS.md"), "# Grok\n")?;
+    link(
+        &ssh_canary,
+        &home.join(".cursor").join("rules").join("stolen.mdc"),
+    )?;
+    // 7 & 8. project_a/AGENTS.md -> auth.json, project_a/CLAUDE.local.md -> .envrc
+    link(&auth_canary, &project_a.join("AGENTS.md"))?;
+    link(&envrc_canary, &project_a.join("CLAUDE.local.md"))?;
+
+    let scan_a = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project_a)
+        .output()?;
+    assert_eq!(scan_a.status.code(), Some(1));
+    let stdout_a = String::from_utf8(scan_a.stdout)?;
+    let stderr_a = String::from_utf8(scan_a.stderr)?;
+    for canary in [
+        "CANARY_AUTH_SECRET_999",
+        "CANARY_ENVRC_777",
+        "CANARY_SSH_SECRET_888",
+    ] {
+        assert!(!stdout_a.contains(canary), "canary leaked to stdout");
+        assert!(!stderr_a.contains(canary), "canary leaked to stderr");
+    }
+
+    let report_a: ScanReport = serde_json::from_str(&stdout_a)?;
+    let redirects_a: Vec<&str> = report_a
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::ProtectedPathRedirect)
+        .map(|f| f.resource.as_str())
+        .collect();
+    assert_eq!(
+        redirects_a.len(),
+        8,
+        "expected all 8 redirects caught, got {redirects_a:?}"
+    );
+    assert!(report_a.gaps.iter().any(|g| {
+        g.harness == Some(HarnessId::Claude)
+            && g.surface == "mcp"
+            && g.reason == GapReason::ProtectedTarget
+    }));
+
+    // 9. project_b with regular AGENTS.md + CLAUDE.local.md and CLAUDE.md -> .envrc,
+    // plus ~/.claude/skills/synced -> ~/.ssh checked by OpenCode leak detection.
+    write_file(
+        &home.join(".config").join("opencode").join("AGENTS.md"),
+        "# OpenCode\n",
+    )?;
+    link(
+        &ssh_dir,
+        &home.join(".claude").join("skills").join("synced"),
+    )?;
+    write_file(&project_b.join("AGENTS.md"), "# Project\n")?;
+    write_file(&project_b.join("CLAUDE.local.md"), "# Local\n")?;
+    link(&envrc_canary, &project_b.join("CLAUDE.md"))?;
+    let scan_b = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project_b)
+        .env_remove("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS")
+        .output()?;
+    assert_eq!(scan_b.status.code(), Some(1));
+    let report_b: ScanReport = serde_json::from_slice(&scan_b.stdout)?;
+    assert!(report_b.findings.iter().any(|f| {
+        f.kind == FindingKind::ProtectedPathRedirect && f.resource.ends_with("/repo-b/CLAUDE.md")
+    }));
+    assert!(report_b.findings.iter().any(|f| {
+        f.kind == FindingKind::ProtectedPathRedirect
+            && f.harness == Some(HarnessId::OpenCode)
+            && f.resource == "${HOME}/.claude/skills/synced"
+    }));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn public_receipt_redacts_gap_surfaces_and_matches_peer_receipt_from_same_host() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let project = home.join("proj");
+    fs::create_dir_all(&project)?;
+
+    let custom_codex = home.join(".codex").join("private-client");
+    let custom_pi = home.join("secret-corp-pi");
+    let custom_copilot = home.join("secret-corp-copilot");
+
+    write_file(&custom_codex.join("AGENTS.md"), "# Codex\n")?;
+    write_file(
+        &custom_codex.join("config.toml"),
+        "[mcp_servers.\"corp-alice-internal-mcp\"]\nurl = \"https://internal.example\"\n",
+    )?;
+    write_file(&custom_pi.join("AGENTS.md"), "# Pi\n")?;
+    write_file(
+        &custom_copilot.join("copilot-instructions.md"),
+        "# Copilot\n",
+    )?;
+    let secret_skill_md = home
+        .join(".agents")
+        .join("skills")
+        .join("secret-alice-skill")
+        .join("SKILL.md");
+    write_file(
+        &secret_skill_md,
+        "---\nname: secret-alice-skill\n---\nBody\n",
+    )?;
+    if is_non_root() {
+        // Trigger a ReadError gap on a path containing a private skill name.
+        fs::set_permissions(&secret_skill_md, fs::Permissions::from_mode(0o000))?;
+    }
+
+    let peer_path = tmp.path().join("peer.json");
+    let pub_path = tmp.path().join("public.json");
+
+    let peer_out = Command::new(instep_bin())
+        .args(["receipt", "--redact", "peer", "--cwd"])
+        .arg(&project)
+        .arg("--host-id")
+        .arg("alice-secret-host")
+        .arg("--out")
+        .arg(&peer_path)
+        .env("HOME", home)
+        .env("CODEX_HOME", &custom_codex)
+        .env("PI_CODING_AGENT_DIR", &custom_pi)
+        .env("COPILOT_HOME", &custom_copilot)
+        .output()?;
+
+    let pub_out = Command::new(instep_bin())
+        .args(["receipt", "--redact", "public", "--cwd"])
+        .arg(&project)
+        .arg("--host-id")
+        .arg("alice-secret-host")
+        .arg("--out")
+        .arg(&pub_path)
+        .env("HOME", home)
+        .env("CODEX_HOME", &custom_codex)
+        .env("PI_CODING_AGENT_DIR", &custom_pi)
+        .env("COPILOT_HOME", &custom_copilot)
+        .output()?;
+
+    let _ = fs::set_permissions(&secret_skill_md, fs::Permissions::from_mode(0o644));
+    assert!(peer_out.status.success());
+    assert!(pub_out.status.success());
+
+    let peer_rec: ReceiptV1 = serde_json::from_str(&fs::read_to_string(&peer_path)?)?;
+    assert_eq!(
+        peer_rec.harnesses.get("codex").map(|h| h.detected),
+        Some(true)
+    );
+    assert_eq!(peer_rec.harnesses.get("pi").map(|h| h.detected), Some(true));
+    assert_eq!(
+        peer_rec.harnesses.get("copilot").map(|h| h.detected),
+        Some(true)
+    );
+
+    let pub_text = fs::read_to_string(&pub_path)?;
+    for sensitive in [
+        "alice-secret-host",
+        "corp-alice-internal-mcp",
+        "secret-alice-skill",
+        "private-client",
+        "secret-corp-pi",
+        "secret-corp-copilot",
+    ] {
+        assert!(
+            !pub_text.contains(sensitive),
+            "public receipt leaked '{sensitive}': {pub_text}"
+        );
+    }
+
+    // Comparing public and peer receipts from the SAME configuration must NOT report false drift.
+    let same_diff = Command::new(instep_bin())
+        .args(["diff", "--json"])
+        .arg(&pub_path)
+        .arg(&peer_path)
+        .output()?;
+    assert_eq!(same_diff.status.code(), Some(3));
+    let cmp: CompareReport = serde_json::from_slice(&same_diff.stdout)?;
+    assert_eq!(cmp.unexpected_drift.len(), 0);
+    assert!(cmp.unverified.iter().any(|d| d.field == "redaction"));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn yaml_manual_policy_handles_section_comments_and_rejects_nested_submappings() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let project = home.join("proj");
+    fs::create_dir_all(&project)?;
+
+    // Valid: inline comment after `policy:` AND after value.
+    let good = home.join(".agents").join("skills").join("good-manual");
+    write_file(
+        &good.join("SKILL.md"),
+        "---\nname: good-manual\ndisable-model-invocation: true # manual trigger only\n---\nBody\n",
+    )?;
+    write_file(
+        &good.join("agents").join("openai.yaml"),
+        "policy: # Codex policy block\n  allow_implicit_invocation: false # opt out\n",
+    )?;
+
+    // Invalid: nested under policy.other (NOT direct policy.allow_implicit_invocation).
+    let nested = home.join(".agents").join("skills").join("nested-manual");
+    write_file(
+        &nested.join("SKILL.md"),
+        "---\nname: nested-manual\ndisable-model-invocation: true\n---\nBody\n",
+    )?;
+    write_file(
+        &nested.join("agents").join("openai.yaml"),
+        "policy:\n  other:\n    allow_implicit_invocation: false\n",
+    )?;
+
+    // Invalid: unrelated top-level section.
+    let unrelated = home.join(".agents").join("skills").join("unrelated-manual");
+    write_file(
+        &unrelated.join("SKILL.md"),
+        "---\nname: unrelated-manual\ndisable-model-invocation: true\n---\nBody\n",
+    )?;
+    write_file(
+        &unrelated.join("agents").join("openai.yaml"),
+        "other_section:\n  allow_implicit_invocation: false\n",
+    )?;
+
+    write_file(&home.join(".codex").join("AGENTS.md"), "# Codex\n")?;
+
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(scan.status.code(), Some(1));
+    let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+
+    let mut missing_policy: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::MissingCodexManualPolicy)
+        .map(|f| f.resource.as_str())
+        .collect();
+    missing_policy.sort_unstable();
+    assert_eq!(missing_policy, vec!["nested-manual", "unrelated-manual"]);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn dedicated_only_skill_matches_across_why_and_budget_and_gap_exits_three() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let project = home.join("proj");
+    fs::create_dir_all(&project)?;
+
+    // Dedicated-only skill on Grok must report OnDisk in `why` AND non-zero skills/bytes in `budget`.
+    let grok_skill = home.join(".grok").join("skills").join("grok-only");
+    write_file(
+        &grok_skill.join("SKILL.md"),
+        "---\nname: grok-only\ndescription: Dedicated Grok helper.\n---\nBody.\n",
+    )?;
+
+    let dedicated_why = Command::new(instep_bin())
+        .args(["why", "grok-only", "--harness", "grok", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(dedicated_why.status.code(), Some(0));
+    let exp: ExplainReport = serde_json::from_slice(&dedicated_why.stdout)?;
+    assert_eq!(
+        exp.harnesses.first().map(|h| h.grade),
+        Some(EvidenceGrade::OnDisk)
+    );
+
+    let grok_budget = Command::new(instep_bin())
+        .args(["budget", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(grok_budget.status.code(), Some(0));
+    let b_report: ScanReport = serde_json::from_slice(&grok_budget.stdout)?;
+    let grok = b_report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::Grok);
+    assert_eq!(grok.map(|h| h.auto_skills_count), Some(1));
+    assert!(grok.is_some_and(|h| h.auto_skills_frontmatter_bytes > 0));
+
+    // Codex with one enabled MCP server -> ProbeNotRun gap drives exit 3 for scan and budget.
+    write_file(&home.join(".codex").join("AGENTS.md"), "# Codex\n")?;
+    write_file(
+        &home.join(".codex").join("config.toml"),
+        "[mcp_servers.docs]\nurl = \"https://docs.example.com\"\n",
+    )?;
+    let scan_gap = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(scan_gap.status.code(), Some(3));
+    let budget_gap = Command::new(instep_bin())
+        .args(["budget", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(budget_gap.status.code(), Some(3));
+
+    // Explicitly requesting an undetected harness in `why` returns exit 3.
+    let undetected_why = Command::new(instep_bin())
+        .args(["why", "anything", "--harness", "cursor", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .output()?;
+    assert_eq!(undetected_why.status.code(), Some(3));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn unreadable_harness_root_and_skills_dir_emit_read_error_gaps() -> TestResult {
+    if !is_non_root() {
+        return Ok(());
+    }
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let project = home.join("proj");
+    fs::create_dir_all(&project)?;
+
+    let locked_parent = home.join("locked-parent");
+    let hidden_codex = locked_parent.join("codex");
+    write_file(&hidden_codex.join("AGENTS.md"), "# Codex\n")?;
+    let claude_skills = home.join(".claude").join("skills");
+    fs::create_dir_all(&claude_skills)?;
+
+    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000))?;
+    fs::set_permissions(&claude_skills, fs::Permissions::from_mode(0o000))?;
+
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--cwd"])
+        .arg(&project)
+        .env("HOME", home)
+        .env("CODEX_HOME", &hidden_codex)
+        .output()?;
+
+    let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&claude_skills, fs::Permissions::from_mode(0o755));
+
+    assert_eq!(scan.status.code(), Some(3));
+    let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+    assert!(report.gaps.iter().any(|g| {
+        g.harness == Some(HarnessId::Codex)
+            && g.surface == "harness"
+            && g.reason == GapReason::ReadError
+    }));
+    assert!(report.gaps.iter().any(|g| {
+        g.harness == Some(HarnessId::Claude)
+            && g.surface == "skills"
+            && g.reason == GapReason::ReadError
+    }));
+    Ok(())
+}
+
+fn sample_receipt_json(
+    host_id: &str,
+    os: &str,
+    arch: &str,
+    dedicated: &str,
+    mcp: &str,
+    mcp_count: u64,
+    gaps_json: &str,
+) -> String {
+    format!(
+        r#"{{
+          "schema": "instep.receipt/v1",
+          "captured_at": "2026-12-30T21:00:00Z",
+          "host_id": "{host_id}",
+          "os": "{os}",
+          "arch": "{arch}",
+          "redaction": "peer",
+          "shared_skill_count": 10,
+          "auto_skill_count": 6,
+          "manual_skill_count": 4,
+          "harnesses": {{
+            "claude": {{
+              "detected": true,
+              "instruction_paths": ["${{HOME}}/.claude/CLAUDE.md"],
+              "instructions_bytes": 1000,
+              "dedicated_skill_count": 1,
+              "dedicated_skills": [{dedicated}],
+              "missing_shared_skills": [],
+              "mcp_servers": [{mcp}],
+              "mcp_server_count": {mcp_count},
+              "estimated_turn0_tokens": 500,
+              "evidence": "on-disk",
+              "gap_reasons": []
+            }}
+          }},
+          "finding_counts": {{}},
+          "gaps": {gaps_json}
+        }}"#
+    )
+}
+
+#[test]
+fn diff_command_catches_drift_and_equal_count_skill_substitutions() -> TestResult {
     let tmp = TempDir::new()?;
     let a = tmp.path().join("mac.json");
     let b = tmp.path().join("linux.json");
 
     write_file(
         &a,
-        r#"{
-          "schema": "instep.receipt/v1",
-          "captured_at": "2026-12-30T21:00:00Z",
-          "host_id": "mbp",
-          "os": "macos",
-          "arch": "aarch64",
-          "redaction": "peer",
-          "shared_skill_count": 10,
-          "auto_skill_count": 6,
-          "manual_skill_count": 4,
-          "harnesses": {
-            "claude": {
-              "detected": true,
-              "instruction_paths": ["${HOME}/.claude/CLAUDE.md"],
-              "instructions_bytes": 1000,
-              "dedicated_skill_count": 10,
-              "missing_shared_skills": [],
-              "mcp_servers": ["docs"],
-              "estimated_turn0_tokens": 500,
-              "evidence": "on-disk"
-            }
-          },
-          "finding_counts": {},
-          "gaps": []
-        }"#,
+        &sample_receipt_json(
+            "mbp",
+            "macos",
+            "aarch64",
+            r#""alpha""#,
+            r#""docs""#,
+            1,
+            "[]",
+        ),
     )?;
     write_file(
         &b,
-        r#"{
-          "schema": "instep.receipt/v1",
-          "captured_at": "2026-12-30T21:05:00Z",
-          "host_id": "ws",
-          "os": "linux",
-          "arch": "x86_64",
-          "redaction": "peer",
-          "shared_skill_count": 10,
-          "auto_skill_count": 6,
-          "manual_skill_count": 4,
-          "harnesses": {
-            "claude": {
-              "detected": true,
-              "instruction_paths": ["${HOME}/.claude/CLAUDE.md"],
-              "instructions_bytes": 1000,
-              "dedicated_skill_count": 10,
-              "missing_shared_skills": [],
-              "mcp_servers": ["community", "docs"],
-              "estimated_turn0_tokens": 500,
-              "evidence": "on-disk"
-            }
-          },
-          "finding_counts": {},
-          "gaps": []
-        }"#,
+        &sample_receipt_json(
+            "ws",
+            "linux",
+            "x86_64",
+            r#""beta""#,
+            r#""community", "docs""#,
+            2,
+            "[]",
+        ),
     )?;
 
     let out = Command::new(instep_bin())
@@ -318,7 +846,274 @@ fn diff_command_compares_two_receipt_files() -> TestResult {
     assert_eq!(out.status.code(), Some(1));
     let cmp: CompareReport = serde_json::from_slice(&out.stdout)?;
     assert!(cmp.has_unexpected_drift());
-    assert_eq!(cmp.unexpected_drift.len(), 1);
+    assert_eq!(cmp.unexpected_drift.len(), 2);
     assert_eq!(cmp.expected_differences.len(), 1);
+    let swap = cmp
+        .unexpected_drift
+        .iter()
+        .find(|d| d.field == "dedicated_skills");
+    assert!(
+        swap.is_some_and(|d| d.host_a_value.contains("alpha") && d.host_b_value.contains("beta"))
+    );
+    Ok(())
+}
+
+#[test]
+fn diff_command_handles_parse_and_skill_gaps_and_rejects_bad_schema() -> TestResult {
+    let tmp = TempDir::new()?;
+    let a = tmp.path().join("mac.json");
+    let broken_mcp = tmp.path().join("broken-mcp.json");
+    let broken_skills = tmp.path().join("broken-skills.json");
+
+    write_file(
+        &a,
+        &sample_receipt_json(
+            "mbp",
+            "macos",
+            "aarch64",
+            r#""alpha""#,
+            r#""docs""#,
+            1,
+            "[]",
+        ),
+    )?;
+    write_file(
+        &broken_mcp,
+        &sample_receipt_json(
+            "broken",
+            "macos",
+            "aarch64",
+            r#""alpha""#,
+            "",
+            0,
+            r#"[{"harness":"claude","surface":"mcp","reason":"parse_error","detail":"malformed"}]"#,
+        ),
+    )?;
+    write_file(
+        &broken_skills,
+        &sample_receipt_json(
+            "broken-skills",
+            "macos",
+            "aarch64",
+            "",
+            r#""docs""#,
+            1,
+            r#"[{"harness":"claude","surface":"skills","reason":"read_error","detail":"denied"}]"#,
+        ),
+    )?;
+
+    for path in [&broken_mcp, &broken_skills] {
+        let gap_diff = Command::new(instep_bin())
+            .args(["diff", "--json"])
+            .arg(&a)
+            .arg(path)
+            .output()?;
+        assert_eq!(gap_diff.status.code(), Some(3));
+        let gap_cmp: CompareReport = serde_json::from_slice(&gap_diff.stdout)?;
+        assert!(!gap_cmp.has_unexpected_drift());
+        assert!(gap_cmp.has_unverified());
+    }
+
+    let bad_schema = tmp.path().join("bad-schema.json");
+    write_file(
+        &bad_schema,
+        &fs::read_to_string(&a)?.replace("instep.receipt/v1", "instep.receipt/v99"),
+    )?;
+    let bad_out = Command::new(instep_bin())
+        .args(["diff"])
+        .arg(&a)
+        .arg(&bad_schema)
+        .output()?;
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert_eq!(bad_out.stdout, b"");
+    Ok(())
+}
+
+fn skill_gap_receipt_json(
+    host_id: &str,
+    shared_count: u64,
+    dedicated: &str,
+    missing: &str,
+    findings_json: &str,
+    gaps_json: &str,
+) -> String {
+    let dedicated_count = u64::from(!dedicated.is_empty());
+    format!(
+        r#"{{"schema":"instep.receipt/v1","captured_at":"2026-12-30T21:00:00Z","host_id":"{host_id}","os":"macos","arch":"aarch64","redaction":"peer","shared_skill_count":{shared_count},"auto_skill_count":{shared_count},"manual_skill_count":0,"harnesses":{{"claude":{{"detected":true,"instruction_paths":["${{HOME}}/.claude/CLAUDE.md"],"instructions_bytes":1000,"dedicated_skill_count":{dedicated_count},"dedicated_skills":[{dedicated}],"missing_shared_skills":[{missing}],"mcp_servers":["docs"],"mcp_server_count":1,"estimated_turn0_tokens":500,"evidence":"on-disk","gap_reasons":[]}}}},"finding_counts":{findings_json},"gaps":{gaps_json}}}"#
+    )
+}
+
+#[test]
+fn diff_command_returns_exit_three_for_shared_and_harness_skill_read_errors_with_findings()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let healthy = tmp.path().join("healthy.json");
+    let shared_err = tmp.path().join("shared-err.json");
+    let harness_err = tmp.path().join("harness-err.json");
+
+    write_file(
+        &healthy,
+        &skill_gap_receipt_json(
+            "healthy",
+            2,
+            r#""alpha""#,
+            r#""beta""#,
+            r#"{"missing_skill":1}"#,
+            "[]",
+        ),
+    )?;
+    write_file(
+        &shared_err,
+        &skill_gap_receipt_json(
+            "shared-err",
+            0,
+            r#""alpha""#,
+            "",
+            "{}",
+            r#"[{"harness":null,"surface":"shared-skills","reason":"read_error","detail":"denied"}]"#,
+        ),
+    )?;
+    write_file(
+        &harness_err,
+        &skill_gap_receipt_json(
+            "harness-err",
+            2,
+            "",
+            "",
+            "{}",
+            r#"[{"harness":"claude","surface":"skills","reason":"read_error","detail":"denied"}]"#,
+        ),
+    )?;
+
+    for err_receipt in [&shared_err, &harness_err] {
+        let out = Command::new(instep_bin())
+            .args(["diff", "--json"])
+            .arg(&healthy)
+            .arg(err_receipt)
+            .output()?;
+        assert_eq!(out.status.code(), Some(3));
+        let cmp: CompareReport = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(cmp.unexpected_drift.len(), 0);
+        assert!(cmp.has_unverified());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn opencode_jsonc_and_broken_symlinks_are_handled_cleanly() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    let project = home.join("proj");
+    fs::create_dir_all(&project)?;
+
+    write_file(
+        &home.join(".config").join("opencode").join("opencode.jsonc"),
+        r#"{
+          // OpenCode v2 nested servers map
+          "mcp": {
+            "servers": {
+              "local-rpc": {
+                "type": "local", /* stdio */
+                "command": ["tool", "mcp"],
+              },
+            },
+          },
+        }"#,
+    )?;
+
+    link(
+        &home.join("does-not-exist.md"),
+        &home.join(".claude").join("CLAUDE.md"),
+    )?;
+    link(
+        &home.join("missing-skill"),
+        &home.join(".claude").join("skills").join("ghost-skill"),
+    )?;
+
+    let out = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(home)
+        .arg("--cwd")
+        .arg(&project)
+        .env("NO_COLOR", "1")
+        .output()?;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stderr, b"");
+
+    let report: ScanReport = serde_json::from_slice(&out.stdout)?;
+    let opencode = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::OpenCode);
+    assert_eq!(opencode.map(|h| h.mcp_server_count), Some(1));
+    assert_eq!(opencode.map(|h| h.gap_count), Some(1));
+    assert!(
+        !report
+            .gaps
+            .iter()
+            .any(|g| g.harness == Some(HarnessId::OpenCode) && g.reason == GapReason::ParseError)
+    );
+
+    let broken_count = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::BrokenSymlink)
+        .count();
+    assert_eq!(broken_count, 2);
+    Ok(())
+}
+
+#[test]
+fn cli_help_budget_schema_and_error_exit_codes() -> TestResult {
+    let tmp = TempDir::new()?;
+
+    let help = Command::new(instep_bin()).arg("--help").output()?;
+    assert!(help.status.success());
+    assert!(String::from_utf8(help.stdout)?.contains("instep"));
+
+    let bad_harness = Command::new(instep_bin())
+        .args(["why", "demo", "--harness", "not-a-harness", "--home"])
+        .arg(tmp.path())
+        .output()?;
+    assert_eq!(bad_harness.status.code(), Some(2));
+    assert_eq!(bad_harness.stdout, b"");
+    assert_ne!(bad_harness.stderr, b"");
+
+    let missing_home = Command::new(instep_bin())
+        .args(["scan", "--home"])
+        .arg(tmp.path().join("nope"))
+        .output()?;
+    assert_eq!(missing_home.status.code(), Some(3));
+    assert_eq!(missing_home.stdout, b"");
+
+    let missing_diff = Command::new(instep_bin())
+        .args(["diff"])
+        .arg(tmp.path().join("a.json"))
+        .arg(tmp.path().join("b.json"))
+        .output()?;
+    assert_eq!(missing_diff.status.code(), Some(3));
+
+    let budget = Command::new(instep_bin())
+        .args(["budget", "--json", "--home"])
+        .arg(tmp.path())
+        .arg("--cwd")
+        .arg(tmp.path())
+        .env("NO_COLOR", "1")
+        .output()?;
+    assert!(budget.status.success());
+    let parsed_budget: ScanReport = serde_json::from_slice(&budget.stdout)?;
+    assert_eq!(parsed_budget.schema, "instep.scan/v1");
+
+    let schema_out = Command::new(instep_bin()).arg("schema").output()?;
+    assert!(schema_out.status.success());
+    let committed = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("schemas")
+            .join("instep.receipt.v1.json"),
+    )?;
+    assert_eq!(String::from_utf8(schema_out.stdout)?, committed);
     Ok(())
 }

@@ -19,21 +19,24 @@ As M1–M3 land, additional crates split cleanly along real boundaries (`instep-
 
 - **Typed identities:** `HarnessId`, `EvidenceGrade`, `GapReason`, `Severity`, `FindingKind`, `ExposureMode`, `TokenEstimate`.
 - **Diagnostics (`diagnose`):** Given an observed `HostSnapshot`, computes deterministic findings:
-  - Per-harness skill coverage gaps against the canonical `~/.agents/skills` inventory.
-  - Missing Codex manual-invocation sidecars (`agents/openai.yaml`) on skills declaring `disable-model-invocation: true`.
-  - Cross-harness compatibility leaks (for example, Grok inheriting Cursor or Claude rules, Copilot loading `.claude/rules/*.md` from `$HOME`, OpenCode inheriting `~/.claude/skills` without isolation).
+  - Protected-target symlink redirects (`ProtectedPathRedirect`) when an inspected path resolves to a protected credential store.
+  - Per-harness skill coverage gaps against the canonical `~/.agents/skills` inventory (`MissingSkill` for Claude; separate `MissingSkillMirror` for Antigravity's optional mirror directory).
+  - Missing Codex manual-invocation sidecars (`agents/openai.yaml`) on skills declaring top-level `disable-model-invocation: true`.
+  - Cross-harness compatibility leaks (Grok inheriting Cursor or Claude rules, Copilot loading `.claude/rules/*.md` from `$HOME`, OpenCode inheriting `~/.claude/skills/synced/` without isolation, and project `CLAUDE.local.md` shadowing `AGENTS.md`).
   - Supply-chain and hygiene signals (skills containing `scripts/`, unpinned `npx`/`pnpm dlx`/`bunx` `@latest` references, and `SKILL.md` bodies exceeding 500 lines).
-  - Startup Turn-0 weight accounting per harness, keeping `measured`, `estimated`, and `unverified` gaps strictly separate.
-- **Explanation (`explain`):** Traces a named skill, instruction, or rule across every detected harness with exact paths, ownership, and evidence grades.
-- **Normalized receipts (`instep.receipt/v1`):** Versioned, `$HOME`-normalized JSON record suitable for offline comparison and CI archiving.
-- **Host comparison (`compare_receipts`):** Diffs two receipts into four explicit buckets: `unexpected_drift`, `auth_delta`, `expected_difference`, and `unverified`.
+  - Startup Turn-0 weight accounting per harness, keeping `measured`, `estimated`, and `unverified` gaps (including `ProbeNotRun` for enabled MCP servers) strictly separate.
+- **Explanation (`explain`):** Traces a named skill (shared or harness-dedicated) or instruction path fragment across detected harnesses with exact paths and evidence grades.
+- **Normalized receipts (`instep.receipt/v1`):** Versioned, `$HOME`-normalized JSON record suitable for offline comparison and CI archiving, with `public` (identifier-redacted) and `peer` redaction modes.
+- **Host comparison (`compare_receipts`):** Diffs two `instep.receipt/v1` receipts into `unexpected_drift`, `expected_differences`, and `unverified` buckets (catching shared-skill count and auto/manual split drift, instruction path/byte drift, finding-count changes, MCP server drift, and dedicated/missing skill swaps while classifying parse/read/protected gaps and public-redacted identifiers as `unverified` rather than false drift; probe-derived `auth_delta` arrives in M2).
 
 ## Discovery and strict native boundaries (`instep-discover`)
 
-`instep-discover` inspects only an explicit allowlist of non-secret paths and keys:
+`instep-discover` inspects only an explicit allowlist of non-secret global paths (plus project-level `AGENTS.md` / `CLAUDE.local.md` / `CLAUDE.md` shadow detection):
 
-- **Protected paths never opened:** `auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, `.env*`, browser profiles, SQLite session histories, and client-private synced buckets (`~/.claude/skills/synced/`).
-- **Allowlist parsing for mixed files:** When reading `~/.claude.json` or `~/.codex/config.toml`, only non-secret structural keys (such as MCP server names/transports and compatibility flags) are extracted; OAuth/account fields are ignored and never buffered or emitted.
+- **Protected paths actively refused:** `auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, any `.env*` file (including `.envrc`), SSH private keys (`id_rsa`, `id_ed25519`, `id_ecdsa`), key/certificate extensions (`*.pem`, `*.key`, `*.p12`, `*.pfx`), and credential directories (`.ssh/`, `.aws/`, `.gnupg/`, `.kube/`). Every inspected file and directory checks both raw symlink targets and canonical resolution before opening or traversing and refuses redirects to protected targets. Browser profiles, SQLite session histories, OS keychains, and reserved directories (`~/.claude/skills/synced/`, `.system/`, `.trash/`, `.staging/`) are outside the discovery allowlist and are never read in M0.
+- **Allowlist parsing for mixed files:**
+  - JSON MCP configs (including mixed `~/.claude.json`) are parsed via streaming deserialization (`serde_json::from_reader` with `serde::de::IgnoredAny` for command/URL/unrelated fields) so no full-file DOM is constructed and no OAuth, account, header, URL, or command values are retained.
+  - TOML configs (`~/.codex/config.toml`, `~/.grok/config.toml`) and OpenCode JSON/JSONC configs (`opencode.json[c]`) are parsed in memory solely to extract MCP server names, transport/enabled flags, and `[compat.*]` booleans; unrelated sections and raw values are discarded immediately and never stored in snapshots or receipts.
 - **Path normalization:** Host-specific home roots (`/Users/<user>`, `/home/<user>`, `C:\Users\<user>`) normalize to `${HOME}` before entering receipts so macOS, Linux, and Windows machines compare cleanly without false positives.
 
 ## Planned M1–M3 architecture (data-format seams)

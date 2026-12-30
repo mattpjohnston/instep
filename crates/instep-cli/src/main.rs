@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use instep_core::{
-    CompareReport, ExplainReport, HarnessId, ReceiptV1, RedactionMode, ScanReport,
-    compare_receipts, diagnose, explain, receipt_v1_json_schema, to_receipt,
+    CompareReport, EvidenceGrade, ExplainReport, HarnessId, RECEIPT_SCHEMA_V1, ReceiptV1,
+    RedactionMode, ScanReport, compare_receipts, diagnose, explain, receipt_v1_json_schema,
+    to_receipt,
 };
-use instep_discover::{DiscoverOptions, discover_host};
+use instep_discover::{DiscoverError, DiscoverOptions, discover_host};
 
 /// Inspect and align coding-agent setups across harnesses and machines.
 #[derive(Debug, Parser)]
@@ -58,7 +59,7 @@ enum Command {
         /// Write receipt to a file instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Redaction level for host identity (`public` omits hostname; `peer` keeps `host_id`).
+        /// Redaction level for host identity and names (`public` redacts identifiers; `peer` keeps normalized names).
         #[arg(long, value_enum, default_value_t = CliRedaction::Public)]
         redact: CliRedaction,
     },
@@ -97,11 +98,23 @@ fn main() -> ExitCode {
     match run(&cli) {
         Ok(code) => code,
         Err(err) => {
+            let code = if is_missing_input_error(&err) { 3 } else { 2 };
             let mut stderr = io::stderr().lock();
             let _ = writeln!(stderr, "error: {err:#}");
-            ExitCode::from(2)
+            ExitCode::from(code)
         }
     }
+}
+
+fn is_missing_input_error(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<DiscoverError>().is_some() {
+        return true;
+    }
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 fn run(cli: &Cli) -> Result<ExitCode> {
@@ -118,14 +131,8 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             receipt_a,
             receipt_b,
         } => {
-            let raw_a = fs::read_to_string(receipt_a)
-                .with_context(|| format!("failed to read {}", receipt_a.display()))?;
-            let raw_b = fs::read_to_string(receipt_b)
-                .with_context(|| format!("failed to read {}", receipt_b.display()))?;
-            let rec_a: ReceiptV1 = serde_json::from_str(&raw_a)
-                .with_context(|| format!("invalid receipt JSON in {}", receipt_a.display()))?;
-            let rec_b: ReceiptV1 = serde_json::from_str(&raw_b)
-                .with_context(|| format!("invalid receipt JSON in {}", receipt_b.display()))?;
+            let rec_a = load_receipt(receipt_a)?;
+            let rec_b = load_receipt(receipt_b)?;
             let cmp = compare_receipts(&rec_a, &rec_b);
             if cli.json {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(&cmp)?)?;
@@ -134,6 +141,8 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             }
             if cmp.has_unexpected_drift() {
                 Ok(ExitCode::from(1))
+            } else if cmp.has_unverified() {
+                Ok(ExitCode::from(3))
             } else {
                 Ok(ExitCode::SUCCESS)
             }
@@ -148,6 +157,8 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             }
             if report.has_actionable_findings() {
                 Ok(ExitCode::from(1))
+            } else if report.has_unverified_gaps() {
+                Ok(ExitCode::from(3))
             } else {
                 Ok(ExitCode::SUCCESS)
             }
@@ -160,12 +171,16 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             } else {
                 render_explain(&report, &mut stdout)?;
             }
+            let explicit_undetected =
+                harness.is_some() && report.harnesses.iter().all(|h| !h.detected);
             let any_missing = report
                 .harnesses
                 .iter()
-                .any(|h| h.detected && matches!(h.grade, instep_core::EvidenceGrade::Missing));
+                .any(|h| h.detected && matches!(h.grade, EvidenceGrade::Missing));
             if any_missing || !report.related_findings.is_empty() {
                 Ok(ExitCode::from(1))
+            } else if explicit_undetected {
+                Ok(ExitCode::from(3))
             } else {
                 Ok(ExitCode::SUCCESS)
             }
@@ -178,7 +193,13 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             } else {
                 render_budget(&report, &mut stdout)?;
             }
-            Ok(ExitCode::SUCCESS)
+            if report.has_actionable_findings() {
+                Ok(ExitCode::from(1))
+            } else if report.has_unverified_gaps() {
+                Ok(ExitCode::from(3))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
         Command::Receipt { out, redact } => {
             let snapshot = discover_host(&build_options(cli)?)?;
@@ -190,7 +211,23 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     }
 }
 
+fn load_receipt(path: &PathBuf) -> Result<ReceiptV1> {
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let receipt: ReceiptV1 = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid receipt JSON in {}", path.display()))?;
+    if receipt.schema != RECEIPT_SCHEMA_V1 {
+        bail!(
+            "unsupported receipt schema '{}' in {} (expected '{RECEIPT_SCHEMA_V1}')",
+            receipt.schema,
+            path.display()
+        );
+    }
+    Ok(receipt)
+}
+
 fn build_options(cli: &Cli) -> Result<DiscoverOptions> {
+    let custom_home = cli.home.is_some();
     let home_dir = match &cli.home {
         Some(path) => path.clone(),
         None => env::var_os("HOME")
@@ -208,12 +245,27 @@ fn build_options(cli: &Cli) -> Result<DiscoverOptions> {
         .as_deref()
         == Some("1");
 
+    // When --home is explicitly overridden (fixtures/tests), ignore ambient harness home overrides
+    // so clean-room inspections do not accidentally read host-level directories.
+    let (codex_home, pi_agent_dir, copilot_home) = if custom_home {
+        (None, None, None)
+    } else {
+        (
+            env::var_os("CODEX_HOME").map(PathBuf::from),
+            env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from),
+            env::var_os("COPILOT_HOME").map(PathBuf::from),
+        )
+    };
+
     Ok(DiscoverOptions {
         home_dir,
         cwd,
         host_id,
         captured_at: utc_now_iso8601(),
         opencode_disable_claude_skills,
+        codex_home,
+        pi_agent_dir,
+        copilot_home,
     })
 }
 
@@ -283,11 +335,8 @@ fn render_scan(report: &ScanReport, out: &mut impl Write) -> io::Result<()> {
         writeln!(out)?;
         writeln!(out, "UNVERIFIED GAPS ({})", report.gaps.len())?;
         for gap in &report.gaps {
-            writeln!(
-                out,
-                "  GAP      {:<11} {} — {}",
-                gap.harness, gap.surface, gap.detail
-            )?;
+            let h = gap.harness.map_or("host", HarnessId::as_str);
+            writeln!(out, "  GAP      {h:<11} {} — {}", gap.surface, gap.detail)?;
         }
     }
 

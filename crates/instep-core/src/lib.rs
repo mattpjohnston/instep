@@ -26,6 +26,7 @@ pub enum HarnessId {
     Codex,
     Antigravity,
     Pi,
+    #[serde(rename = "opencode")]
     OpenCode,
     Copilot,
     Grok,
@@ -75,7 +76,7 @@ impl HarnessId {
         }
     }
 
-    /// Whether this harness reads `~/.agents/skills` directly without per-skill links.
+    /// Whether this harness reads `~/.agents/skills` directly without requiring per-skill links.
     #[must_use]
     pub const fn reads_shared_skills_natively(self) -> bool {
         matches!(
@@ -89,10 +90,16 @@ impl HarnessId {
         )
     }
 
-    /// Whether this harness also maintains its own global skill link directory that should stay aligned.
+    /// Whether this harness requires dedicated per-skill links to discover shared skills.
     #[must_use]
-    pub const fn expects_dedicated_skill_links(self) -> bool {
-        matches!(self, Self::Claude | Self::Antigravity)
+    pub const fn requires_dedicated_skill_links(self) -> bool {
+        matches!(self, Self::Claude)
+    }
+
+    /// Whether this harness also maintains a dedicated global skill mirror directory.
+    #[must_use]
+    pub const fn has_dedicated_skill_mirror(self) -> bool {
+        matches!(self, Self::Antigravity)
     }
 }
 
@@ -181,12 +188,14 @@ pub enum GapReason {
     CloudManaged,
     MissingBinary,
     ParseError,
+    ReadError,
+    ProtectedTarget,
 }
 
 /// Recorded coverage gap so missing evidence is never folded into zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnverifiedGap {
-    pub harness: HarnessId,
+    pub harness: Option<HarnessId>,
     pub surface: String,
     pub reason: GapReason,
     pub detail: String,
@@ -220,7 +229,9 @@ impl fmt::Display for Severity {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
+    ProtectedPathRedirect,
     MissingSkill,
+    MissingSkillMirror,
     MissingCodexManualPolicy,
     CrossHarnessRuleLeak,
     UnisolatedSkillInheritance,
@@ -236,7 +247,9 @@ impl FindingKind {
     #[must_use]
     pub const fn tag(self) -> &'static str {
         match self {
+            Self::ProtectedPathRedirect => "SECURITY",
             Self::MissingSkill => "MISSING",
+            Self::MissingSkillMirror => "MIRROR",
             Self::MissingCodexManualPolicy => "POLICY",
             Self::CrossHarnessRuleLeak | Self::UnisolatedSkillInheritance => "LEAK",
             Self::ProjectInstructionShadowed => "SHADOW",
@@ -251,7 +264,9 @@ impl FindingKind {
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
+            Self::ProtectedPathRedirect => "protected_path_redirect",
             Self::MissingSkill => "missing_skill",
+            Self::MissingSkillMirror => "missing_skill_mirror",
             Self::MissingCodexManualPolicy => "missing_codex_manual_policy",
             Self::CrossHarnessRuleLeak => "cross_harness_rule_leak",
             Self::UnisolatedSkillInheritance => "unisolated_skill_inheritance",
@@ -315,15 +330,16 @@ pub struct InstructionEntry {
     pub broken_symlink: bool,
 }
 
-/// Detected cross-harness compatibility leak or shadowing issue.
+/// Detected cross-harness compatibility leak, shadowing, or protected redirect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LeakObservation {
     pub kind: FindingKind,
     pub severity: Severity,
-    pub consumer: HarnessId,
+    pub consumer: Option<HarnessId>,
     pub source_owner: Option<HarnessId>,
     pub path: String,
     pub bytes: u64,
+    pub adds_startup_weight: bool,
     pub summary: String,
     pub next_action: String,
 }
@@ -335,6 +351,8 @@ pub struct HarnessSnapshot {
     pub detected: bool,
     pub instructions: Vec<InstructionEntry>,
     pub dedicated_skills: BTreeSet<String>,
+    #[serde(default)]
+    pub dedicated_only_skills: Vec<SkillEntry>,
     pub reserved_dirs: BTreeSet<String>,
     pub broken_skill_links: Vec<String>,
     pub mcp_servers: Vec<McpServerEntry>,
@@ -351,6 +369,7 @@ pub struct HostSnapshot {
     pub shared_skills: Vec<SkillEntry>,
     pub harnesses: Vec<HarnessSnapshot>,
     pub leaks: Vec<LeakObservation>,
+    pub host_gaps: Vec<UnverifiedGap>,
 }
 
 /// Individual actionable diagnostic finding.
@@ -407,6 +426,12 @@ impl ScanReport {
             .iter()
             .any(|f| matches!(f.severity, Severity::High | Severity::Medium))
     }
+
+    /// Whether any unverified coverage gaps prevent a clean `0` verdict (drives exit code `3`).
+    #[must_use]
+    pub fn has_unverified_gaps(&self) -> bool {
+        !self.gaps.is_empty()
+    }
 }
 
 /// Redaction level for exported host receipts.
@@ -424,10 +449,13 @@ pub struct ReceiptHarness {
     pub instruction_paths: Vec<String>,
     pub instructions_bytes: u64,
     pub dedicated_skill_count: u64,
+    pub dedicated_skills: Vec<String>,
     pub missing_shared_skills: Vec<String>,
     pub mcp_servers: Vec<String>,
+    pub mcp_server_count: u64,
     pub estimated_turn0_tokens: u64,
     pub evidence: EvidenceGrade,
+    pub gap_reasons: Vec<GapReason>,
 }
 
 /// Portable, `$HOME`-normalized host receipt (`instep.receipt/v1`).
@@ -486,6 +514,12 @@ impl CompareReport {
     #[must_use]
     pub fn has_unexpected_drift(&self) -> bool {
         !self.unexpected_drift.is_empty()
+    }
+
+    /// Returns true if any compared surface was unverified.
+    #[must_use]
+    pub fn has_unverified(&self) -> bool {
+        !self.unverified.is_empty()
     }
 }
 
@@ -559,7 +593,7 @@ fn inspect_shared_skills(
                     harness: Some(HarnessId::Codex),
                     resource: skill.name.clone(),
                     summary: format!(
-                        "manual skill '{}' lacks Codex agents/openai.yaml (allow_implicit_invocation: false)",
+                        "manual skill '{}' lacks Codex agents/openai.yaml (policy.allow_implicit_invocation: false)",
                         skill.name
                     ),
                     evidence: EvidenceGrade::OnDisk,
@@ -677,13 +711,30 @@ fn collect_harness_findings(
         });
     }
 
-    if hs.detected && hs.harness.expects_dedicated_skill_links() {
+    let skills_unreadable = hs.gaps.iter().any(|g| {
+        g.surface == "skills"
+            && matches!(g.reason, GapReason::ReadError | GapReason::ProtectedTarget)
+    });
+
+    if hs.detected
+        && !skills_unreadable
+        && (hs.harness.requires_dedicated_skill_links() || hs.harness.has_dedicated_skill_mirror())
+    {
         let missing: Vec<&str> = shared_names
             .iter()
             .copied()
             .filter(|name| !hs.dedicated_skills.contains(*name))
             .collect();
         if !missing.is_empty() {
+            let (severity, kind, verb) = if hs.harness.requires_dedicated_skill_links() {
+                (Severity::High, FindingKind::MissingSkill, "is missing")
+            } else {
+                (
+                    Severity::Medium,
+                    FindingKind::MissingSkillMirror,
+                    "dedicated mirror directory lacks",
+                )
+            };
             let sample: Vec<&str> = missing.iter().copied().take(5).collect();
             let suffix = if missing.len() > 5 {
                 format!(", +{} more", missing.len().saturating_sub(5))
@@ -691,12 +742,12 @@ fn collect_harness_findings(
                 String::new()
             };
             findings.push(Finding {
-                severity: Severity::High,
-                kind: FindingKind::MissingSkill,
+                severity,
+                kind,
                 harness: Some(hs.harness),
-                resource: format!("{} skill(s)", missing.len()),
+                resource: missing.join(","),
                 summary: format!(
-                    "{} is missing {} of {} shared skill(s) ({}{})",
+                    "{} {verb} {} of {} shared skill(s) ({}{})",
                     hs.harness.display_name(),
                     missing.len(),
                     shared_names.len(),
@@ -715,26 +766,55 @@ fn collect_harness_findings(
     instructions_bytes
 }
 
-fn inspect_harness_budget(
+struct HarnessSkillWeights {
+    auto_count: u64,
+    auto_bytes: u64,
+    manual_count: u64,
+    manual_risk_bytes: u64,
+}
+
+fn compute_harness_skill_weights(
     snapshot: &HostSnapshot,
     hs: &HarnessSnapshot,
-    shared_names: &BTreeSet<&str>,
     stats: &SkillStats,
-    findings: &mut Vec<Finding>,
-) -> HarnessBudget {
-    let instructions_bytes = collect_harness_findings(hs, shared_names, findings);
+) -> HarnessSkillWeights {
+    if !hs.detected {
+        return HarnessSkillWeights {
+            auto_count: 0,
+            auto_bytes: 0,
+            manual_count: 0,
+            manual_risk_bytes: 0,
+        };
+    }
 
-    let leak_bytes: u64 = snapshot
-        .leaks
+    let dedicated_auto_count = u64::try_from(
+        hs.dedicated_only_skills
+            .iter()
+            .filter(|s| !s.manual_only)
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
+    let dedicated_auto_bytes: u64 = hs
+        .dedicated_only_skills
         .iter()
-        .filter(|l| l.consumer == hs.harness)
-        .map(|l| l.bytes)
+        .filter(|s| !s.manual_only)
+        .map(|s| s.frontmatter_bytes)
         .sum();
+    let dedicated_manual_count = u64::try_from(
+        hs.dedicated_only_skills
+            .iter()
+            .filter(|s| s.manual_only)
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
 
-    let (effective_auto_count, effective_auto_bytes) = if !hs.detected {
-        (0, 0)
-    } else if hs.harness.reads_shared_skills_natively() {
-        (stats.auto_count, stats.auto_frontmatter_bytes)
+    let (auto_count, auto_bytes) = if hs.harness.reads_shared_skills_natively() {
+        (
+            stats.auto_count.saturating_add(dedicated_auto_count),
+            stats
+                .auto_frontmatter_bytes
+                .saturating_add(dedicated_auto_bytes),
+        )
     } else {
         let count = u64::try_from(
             snapshot
@@ -744,44 +824,102 @@ fn inspect_harness_budget(
                 .count(),
         )
         .unwrap_or(u64::MAX);
-        let bytes = snapshot
+        let bytes: u64 = snapshot
             .shared_skills
             .iter()
             .filter(|s| !s.manual_only && hs.dedicated_skills.contains(&s.name))
             .map(|s| s.frontmatter_bytes)
             .sum();
-        (count, bytes)
+        (
+            count.saturating_add(dedicated_auto_count),
+            bytes.saturating_add(dedicated_auto_bytes),
+        )
     };
 
-    let manual_risk_bytes = if hs.detected {
-        match hs.harness {
-            HarnessId::Codex => snapshot
+    let manual_risk_bytes = match hs.harness {
+        HarnessId::Codex => {
+            let shared_risk: u64 = snapshot
                 .shared_skills
                 .iter()
                 .filter(|s| s.manual_only && !s.has_codex_manual_policy)
                 .map(|s| s.frontmatter_bytes)
-                .sum(),
-            HarnessId::Grok | HarnessId::OpenCode | HarnessId::Cursor => {
-                stats.manual_frontmatter_bytes
-            }
-            HarnessId::Claude | HarnessId::Antigravity | HarnessId::Pi | HarnessId::Copilot => 0,
+                .sum();
+            let dedicated_risk: u64 = hs
+                .dedicated_only_skills
+                .iter()
+                .filter(|s| s.manual_only && !s.has_codex_manual_policy)
+                .map(|s| s.frontmatter_bytes)
+                .sum();
+            shared_risk.saturating_add(dedicated_risk)
         }
-    } else {
-        0
+        HarnessId::Grok | HarnessId::OpenCode | HarnessId::Cursor => {
+            let dedicated_manual_bytes: u64 = hs
+                .dedicated_only_skills
+                .iter()
+                .filter(|s| s.manual_only)
+                .map(|s| s.frontmatter_bytes)
+                .sum();
+            stats
+                .manual_frontmatter_bytes
+                .saturating_add(dedicated_manual_bytes)
+        }
+        HarnessId::Claude | HarnessId::Antigravity | HarnessId::Pi | HarnessId::Copilot => 0,
     };
 
+    HarnessSkillWeights {
+        auto_count,
+        auto_bytes,
+        manual_count: stats.manual_count.saturating_add(dedicated_manual_count),
+        manual_risk_bytes,
+    }
+}
+
+fn inspect_harness_budget(
+    snapshot: &HostSnapshot,
+    hs: &HarnessSnapshot,
+    shared_names: &BTreeSet<&str>,
+    stats: &SkillStats,
+    findings: &mut Vec<Finding>,
+    all_gaps: &mut Vec<UnverifiedGap>,
+) -> HarnessBudget {
+    let instructions_bytes = collect_harness_findings(hs, shared_names, findings);
+
+    let mut harness_gaps = hs.gaps.clone();
+    let enabled_mcp_count = hs.mcp_servers.iter().filter(|m| m.enabled).count();
+    if hs.detected && enabled_mcp_count > 0 {
+        harness_gaps.push(UnverifiedGap {
+            harness: Some(hs.harness),
+            surface: "mcp-schemas".to_owned(),
+            reason: GapReason::ProbeNotRun,
+            detail: format!(
+                "{enabled_mcp_count} enabled MCP server(s) not probed for Turn-0 schema weight"
+            ),
+        });
+    }
+
+    let leak_bytes: u64 = snapshot
+        .leaks
+        .iter()
+        .filter(|l| l.consumer == Some(hs.harness) && l.adds_startup_weight)
+        .map(|l| l.bytes)
+        .sum();
+
+    let weights = compute_harness_skill_weights(snapshot, hs, stats);
     let total_est_bytes = instructions_bytes
         .saturating_add(leak_bytes)
-        .saturating_add(effective_auto_bytes);
+        .saturating_add(weights.auto_bytes);
+
+    let gap_count = u64::try_from(harness_gaps.len()).unwrap_or(u64::MAX);
+    all_gaps.extend(harness_gaps);
 
     HarnessBudget {
         harness: hs.harness,
         detected: hs.detected,
         instructions_bytes: instructions_bytes.saturating_add(leak_bytes),
-        auto_skills_count: effective_auto_count,
-        auto_skills_frontmatter_bytes: effective_auto_bytes,
-        manual_skills_count: if hs.detected { stats.manual_count } else { 0 },
-        manual_skills_risk_bytes: manual_risk_bytes,
+        auto_skills_count: weights.auto_count,
+        auto_skills_frontmatter_bytes: weights.auto_bytes,
+        manual_skills_count: weights.manual_count,
+        manual_skills_risk_bytes: weights.manual_risk_bytes,
         mcp_server_count: u64::try_from(hs.mcp_servers.len()).unwrap_or(u64::MAX),
         estimated_turn0_tokens: if hs.detected {
             estimate_tokens(total_est_bytes)
@@ -793,7 +931,7 @@ fn inspect_harness_budget(
         } else {
             Provenance::Unverified
         },
-        gap_count: u64::try_from(hs.gaps.len()).unwrap_or(u64::MAX),
+        gap_count,
     }
 }
 
@@ -815,15 +953,15 @@ pub fn diagnose(snapshot: &HostSnapshot) -> ScanReport {
     let stats = inspect_shared_skills(&snapshot.shared_skills, codex_detected, &mut findings);
 
     let mut budgets = Vec::with_capacity(snapshot.harnesses.len());
-    let mut all_gaps = Vec::new();
+    let mut all_gaps = snapshot.host_gaps.clone();
     for hs in &snapshot.harnesses {
-        all_gaps.extend(hs.gaps.iter().cloned());
         budgets.push(inspect_harness_budget(
             snapshot,
             hs,
             &shared_names,
             &stats,
             &mut findings,
+            &mut all_gaps,
         ));
     }
 
@@ -831,7 +969,7 @@ pub fn diagnose(snapshot: &HostSnapshot) -> ScanReport {
         findings.push(Finding {
             severity: leak.severity,
             kind: leak.kind,
-            harness: Some(leak.consumer),
+            harness: leak.consumer,
             resource: leak.path.clone(),
             summary: leak.summary.clone(),
             evidence: EvidenceGrade::OnDisk,
@@ -878,9 +1016,10 @@ fn explain_harness_row(
         };
     }
 
+    let has_dedicated = hs.dedicated_skills.contains(resource);
+
     if let Some(skill) = shared {
-        let has_dedicated = hs.dedicated_skills.contains(resource);
-        let (grade, detail) = if hs.harness.expects_dedicated_skill_links() {
+        let (grade, detail) = if hs.harness.requires_dedicated_skill_links() {
             if has_dedicated {
                 (
                     EvidenceGrade::OnDisk,
@@ -896,12 +1035,26 @@ fn explain_harness_row(
                     ),
                 )
             }
+        } else if hs.harness.has_dedicated_skill_mirror() {
+            if has_dedicated {
+                (
+                    EvidenceGrade::OnDisk,
+                    "present in ~/.agents/skills and dedicated mirror (not yet natively probed)"
+                        .to_owned(),
+                )
+            } else {
+                (
+                    EvidenceGrade::OnDisk,
+                    "present in ~/.agents/skills; missing dedicated mirror link under ~/.gemini/config/skills"
+                        .to_owned(),
+                )
+            }
         } else if hs.harness.reads_shared_skills_natively() {
             let note = if hs.harness == HarnessId::Codex
                 && skill.manual_only
                 && !skill.has_codex_manual_policy
             {
-                "reads ~/.agents/skills natively, but missing Codex agents/openai.yaml manual-only policy"
+                "reads ~/.agents/skills natively, but missing Codex agents/openai.yaml policy.allow_implicit_invocation: false"
             } else {
                 "reads ~/.agents/skills natively (not yet natively probed)"
             };
@@ -922,6 +1075,16 @@ fn explain_harness_row(
             detected: true,
             grade,
             detail,
+        };
+    }
+
+    if has_dedicated {
+        return HarnessExplainRow {
+            harness: hs.harness,
+            detected: true,
+            grade: EvidenceGrade::OnDisk,
+            detail: "present in harness skill directory only (absent from ~/.agents/skills)"
+                .to_owned(),
         };
     }
 
@@ -968,7 +1131,9 @@ pub fn explain(
         .into_iter()
         .filter(|f| {
             let harness_ok = filter.is_none_or(|t| f.harness.is_none() || f.harness == Some(t));
-            harness_ok && (f.resource == resource || f.summary.contains(resource))
+            let matches_resource =
+                f.resource == resource || f.resource.split(',').any(|item| item == resource);
+            harness_ok && matches_resource
         })
         .collect();
 
@@ -980,6 +1145,146 @@ pub fn explain(
         has_codex_manual_policy: shared.map(|s| s.has_codex_manual_policy),
         harnesses,
         related_findings,
+    }
+}
+
+fn redact_names(items: &[String], prefix: &str) -> Vec<String> {
+    (1..=items.len())
+        .map(|idx| format!("{prefix}-{idx}"))
+        .collect()
+}
+
+fn redact_surface_public(surface: &str) -> String {
+    const ALLOWED_SURFACES: &[&str] = &[
+        "harness",
+        "shared-skills",
+        "skills",
+        "instructions",
+        "mcp",
+        "mcp-schemas",
+        "rules",
+        "user-rules",
+    ];
+    if ALLOWED_SURFACES.contains(&surface) {
+        surface.to_owned()
+    } else {
+        "redacted-surface".to_owned()
+    }
+}
+
+fn format_finding_counts(counts: &BTreeMap<String, u64>) -> String {
+    if counts.is_empty() {
+        return "none".to_owned();
+    }
+    counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn symmetric_diff_summary(a: &[String], b: &[String]) -> (String, String) {
+    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    let only_a: Vec<&str> = set_a.difference(&set_b).copied().collect();
+    let only_b: Vec<&str> = set_b.difference(&set_a).copied().collect();
+    let fmt = |items: &[&str], total: usize| {
+        if items.is_empty() {
+            format!("{total} total")
+        } else {
+            format!("{total} total (only: [{}])", items.join(", "))
+        }
+    };
+    (fmt(&only_a, a.len()), fmt(&only_b, b.len()))
+}
+
+fn redact_instruction_path_public(path: &str) -> String {
+    const STANDARD_INSTRUCTION_PATHS: &[&str] = &[
+        "${HOME}/.claude/CLAUDE.md",
+        "${HOME}/.codex/AGENTS.override.md",
+        "${HOME}/.codex/AGENTS.md",
+        "${HOME}/.gemini/GEMINI.md",
+        "${HOME}/.gemini/AGENTS.md",
+        "${HOME}/.pi/agent/AGENTS.override.md",
+        "${HOME}/.pi/agent/AGENTS.md",
+        "${HOME}/.config/opencode/AGENTS.md",
+        "${HOME}/.copilot/copilot-instructions.md",
+        "${HOME}/.grok/AGENTS.md",
+    ];
+    if STANDARD_INSTRUCTION_PATHS.contains(&path) {
+        return path.to_owned();
+    }
+    let file_name = path.rsplit('/').next().unwrap_or("instructions.md");
+    format!("<redacted-path>/{file_name}")
+}
+
+fn build_receipt_harness(
+    hs: &HarnessSnapshot,
+    report: &ScanReport,
+    shared_names: &BTreeSet<&str>,
+    redaction: RedactionMode,
+) -> ReceiptHarness {
+    let budget = report.harnesses.iter().find(|b| b.harness == hs.harness);
+    let raw_missing: Vec<String> = if hs.detected
+        && (hs.harness.requires_dedicated_skill_links() || hs.harness.has_dedicated_skill_mirror())
+    {
+        shared_names
+            .iter()
+            .copied()
+            .filter(|name| !hs.dedicated_skills.contains(*name))
+            .map(ToOwned::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let raw_dedicated: Vec<String> = hs.dedicated_skills.iter().cloned().collect();
+    let mut raw_mcp: Vec<String> = hs.mcp_servers.iter().map(|m| m.name.clone()).collect();
+    raw_mcp.sort();
+
+    let (dedicated_skills, missing_shared_skills, mcp_servers) = match redaction {
+        RedactionMode::Public => (
+            redact_names(&raw_dedicated, "redacted-skill"),
+            redact_names(&raw_missing, "redacted-missing"),
+            redact_names(&raw_mcp, "redacted-mcp"),
+        ),
+        RedactionMode::Peer => (raw_dedicated, raw_missing, raw_mcp),
+    };
+
+    let gap_reasons: Vec<GapReason> = report
+        .gaps
+        .iter()
+        .filter(|g| g.harness == Some(hs.harness))
+        .map(|g| g.reason)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let instruction_paths: Vec<String> = match redaction {
+        RedactionMode::Public => hs
+            .instructions
+            .iter()
+            .map(|i| redact_instruction_path_public(&i.path))
+            .collect(),
+        RedactionMode::Peer => hs.instructions.iter().map(|i| i.path.clone()).collect(),
+    };
+
+    ReceiptHarness {
+        detected: hs.detected,
+        instruction_paths,
+        instructions_bytes: budget.map_or(0, |b| b.instructions_bytes),
+        dedicated_skill_count: u64::try_from(hs.dedicated_skills.len()).unwrap_or(u64::MAX),
+        dedicated_skills,
+        missing_shared_skills,
+        mcp_server_count: u64::try_from(hs.mcp_servers.len()).unwrap_or(u64::MAX),
+        mcp_servers,
+        estimated_turn0_tokens: budget.map_or(0, |b| b.estimated_turn0_tokens),
+        evidence: if hs.detected {
+            EvidenceGrade::OnDisk
+        } else {
+            EvidenceGrade::Unverified
+        },
+        gap_reasons,
     }
 }
 
@@ -995,37 +1300,9 @@ pub fn to_receipt(snapshot: &HostSnapshot, redaction: RedactionMode) -> ReceiptV
 
     let mut harnesses = BTreeMap::new();
     for hs in &snapshot.harnesses {
-        let budget = report.harnesses.iter().find(|b| b.harness == hs.harness);
-        let missing_shared_skills = if hs.detected && hs.harness.expects_dedicated_skill_links() {
-            shared_names
-                .iter()
-                .copied()
-                .filter(|name| !hs.dedicated_skills.contains(*name))
-                .map(ToOwned::to_owned)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let mut mcp_servers: Vec<String> = hs.mcp_servers.iter().map(|m| m.name.clone()).collect();
-        mcp_servers.sort();
-
         harnesses.insert(
             hs.harness.as_str().to_owned(),
-            ReceiptHarness {
-                detected: hs.detected,
-                instruction_paths: hs.instructions.iter().map(|i| i.path.clone()).collect(),
-                instructions_bytes: budget.map_or(0, |b| b.instructions_bytes),
-                dedicated_skill_count: u64::try_from(hs.dedicated_skills.len()).unwrap_or(u64::MAX),
-                missing_shared_skills,
-                mcp_servers,
-                estimated_turn0_tokens: budget.map_or(0, |b| b.estimated_turn0_tokens),
-                evidence: if hs.detected {
-                    EvidenceGrade::OnDisk
-                } else {
-                    EvidenceGrade::Unverified
-                },
-            },
+            build_receipt_harness(hs, &report, &shared_names, redaction),
         );
     }
 
@@ -1042,6 +1319,20 @@ pub fn to_receipt(snapshot: &HostSnapshot, redaction: RedactionMode) -> ReceiptV
         RedactionMode::Peer => snapshot.host_id.clone(),
     };
 
+    let gaps = match redaction {
+        RedactionMode::Public => report
+            .gaps
+            .into_iter()
+            .map(|g| UnverifiedGap {
+                harness: g.harness,
+                surface: redact_surface_public(&g.surface),
+                reason: g.reason,
+                detail: "redacted in public receipt".to_owned(),
+            })
+            .collect(),
+        RedactionMode::Peer => report.gaps,
+    };
+
     ReceiptV1 {
         schema: RECEIPT_SCHEMA_V1.to_owned(),
         captured_at: snapshot.captured_at.clone(),
@@ -1054,93 +1345,437 @@ pub fn to_receipt(snapshot: &HostSnapshot, redaction: RedactionMode) -> ReceiptV
         manual_skill_count: report.manual_skill_count,
         harnesses,
         finding_counts,
-        gaps: report.gaps,
+        gaps,
     }
 }
 
-fn compare_harness_entry(
-    key: &str,
-    a: &ReceiptV1,
-    b: &ReceiptV1,
-    unexpected_drift: &mut Vec<DiffItem>,
-    expected_differences: &mut Vec<DiffItem>,
-    unverified: &mut Vec<DiffItem>,
-) {
-    let (Some(ha), Some(hb)) = (a.harnesses.get(key), b.harnesses.get(key)) else {
-        unverified.push(DiffItem {
-            category: DiffCategory::Unverified,
-            harness: Some(key.to_owned()),
-            field: "presence".to_owned(),
-            host_a_value: a.harnesses.contains_key(key).to_string(),
-            host_b_value: b.harnesses.contains_key(key).to_string(),
-            summary: format!("{key} was not recorded in both receipts"),
-        });
-        return;
-    };
+fn has_surface_gap(receipt: &ReceiptV1, harness: Option<&str>, surface: &str) -> bool {
+    receipt.gaps.iter().any(|g| {
+        g.harness.map(HarnessId::as_str) == harness
+            && g.surface == surface
+            && matches!(
+                g.reason,
+                GapReason::ParseError | GapReason::ReadError | GapReason::ProtectedTarget
+            )
+    })
+}
 
-    if ha.detected != hb.detected {
-        expected_differences.push(DiffItem {
-            category: DiffCategory::ExpectedDifference,
-            harness: Some(key.to_owned()),
-            field: "detected".to_owned(),
-            host_a_value: ha.detected.to_string(),
-            host_b_value: hb.detected.to_string(),
-            summary: format!(
-                "{key} is installed on one host only ({}={}, {}={})",
-                a.host_id, ha.detected, b.host_id, hb.detected
-            ),
-        });
-        return;
-    }
-    if !ha.detected {
-        return;
+fn has_any_coverage_gap(receipt: &ReceiptV1) -> bool {
+    receipt.gaps.iter().any(|g| {
+        matches!(
+            g.reason,
+            GapReason::ParseError | GapReason::ReadError | GapReason::ProtectedTarget
+        )
+    })
+}
+
+struct CompareAcc<'a> {
+    a: &'a ReceiptV1,
+    b: &'a ReceiptV1,
+    any_public: bool,
+    unexpected_drift: Vec<DiffItem>,
+    expected_differences: Vec<DiffItem>,
+    unverified: Vec<DiffItem>,
+}
+
+impl CompareAcc<'_> {
+    fn compare_mcp(&mut self, key: &str, ha: &ReceiptHarness, hb: &ReceiptHarness) {
+        let gap_a = has_surface_gap(self.a, Some(key), "mcp");
+        let gap_b = has_surface_gap(self.b, Some(key), "mcp");
+        if gap_a || gap_b {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: Some(key.to_owned()),
+                field: "mcp_servers".to_owned(),
+                host_a_value: if gap_a {
+                    "unverified".to_owned()
+                } else {
+                    ha.mcp_server_count.to_string()
+                },
+                host_b_value: if gap_b {
+                    "unverified".to_owned()
+                } else {
+                    hb.mcp_server_count.to_string()
+                },
+                summary: format!(
+                    "{key} MCP comparison incomplete due to parse/read gap on one host"
+                ),
+            });
+        } else if self.any_public {
+            if ha.mcp_server_count != hb.mcp_server_count {
+                self.unexpected_drift.push(DiffItem {
+                    category: DiffCategory::UnexpectedDrift,
+                    harness: Some(key.to_owned()),
+                    field: "mcp_servers".to_owned(),
+                    host_a_value: format!("{} server(s)", ha.mcp_server_count),
+                    host_b_value: format!("{} server(s)", hb.mcp_server_count),
+                    summary: format!(
+                        "{key} MCP server count differs ({} on {} vs {} on {})",
+                        ha.mcp_server_count, self.a.host_id, hb.mcp_server_count, self.b.host_id
+                    ),
+                });
+            }
+        } else if ha.mcp_servers != hb.mcp_servers {
+            self.unexpected_drift.push(DiffItem {
+                category: DiffCategory::UnexpectedDrift,
+                harness: Some(key.to_owned()),
+                field: "mcp_servers".to_owned(),
+                host_a_value: ha.mcp_servers.join(", "),
+                host_b_value: hb.mcp_servers.join(", "),
+                summary: format!(
+                    "{key} MCP servers differ ({}: [{}] vs {}: [{}])",
+                    self.a.host_id,
+                    ha.mcp_servers.join(", "),
+                    self.b.host_id,
+                    hb.mcp_servers.join(", ")
+                ),
+            });
+        }
     }
 
-    if ha.mcp_servers != hb.mcp_servers {
-        unexpected_drift.push(DiffItem {
+    fn compare_skills(&mut self, key: &str, ha: &ReceiptHarness, hb: &ReceiptHarness) {
+        let gap_a = has_surface_gap(self.a, Some(key), "skills");
+        let gap_b = has_surface_gap(self.b, Some(key), "skills");
+        if gap_a || gap_b {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: Some(key.to_owned()),
+                field: "dedicated_skills".to_owned(),
+                host_a_value: if gap_a {
+                    "unverified".to_owned()
+                } else {
+                    ha.dedicated_skill_count.to_string()
+                },
+                host_b_value: if gap_b {
+                    "unverified".to_owned()
+                } else {
+                    hb.dedicated_skill_count.to_string()
+                },
+                summary: format!(
+                    "{key} skill comparison incomplete due to read/protection gap on one host"
+                ),
+            });
+            return;
+        }
+
+        let dedicated_differs = if self.any_public {
+            ha.dedicated_skill_count != hb.dedicated_skill_count
+        } else {
+            ha.dedicated_skill_count != hb.dedicated_skill_count
+                || ha.dedicated_skills != hb.dedicated_skills
+        };
+        if dedicated_differs {
+            let (val_a, val_b) = if self.any_public {
+                (
+                    format!("{} skill(s)", ha.dedicated_skill_count),
+                    format!("{} skill(s)", hb.dedicated_skill_count),
+                )
+            } else {
+                symmetric_diff_summary(&ha.dedicated_skills, &hb.dedicated_skills)
+            };
+            self.unexpected_drift.push(DiffItem {
+                category: DiffCategory::UnexpectedDrift,
+                harness: Some(key.to_owned()),
+                field: "dedicated_skills".to_owned(),
+                summary: format!(
+                    "{key} dedicated skills differ ({}: {val_a} vs {}: {val_b})",
+                    self.a.host_id, self.b.host_id
+                ),
+                host_a_value: val_a,
+                host_b_value: val_b,
+            });
+        }
+
+        let shared_gap_a = has_surface_gap(self.a, None, "shared-skills");
+        let shared_gap_b = has_surface_gap(self.b, None, "shared-skills");
+        if shared_gap_a || shared_gap_b {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: Some(key.to_owned()),
+                field: "missing_shared_skills".to_owned(),
+                host_a_value: if shared_gap_a {
+                    "unverified".to_owned()
+                } else {
+                    ha.missing_shared_skills.len().to_string()
+                },
+                host_b_value: if shared_gap_b {
+                    "unverified".to_owned()
+                } else {
+                    hb.missing_shared_skills.len().to_string()
+                },
+                summary: format!(
+                    "{key} missing-skill comparison incomplete due to shared-skills gap on one host"
+                ),
+            });
+            return;
+        }
+
+        let missing_differs = if self.any_public {
+            ha.missing_shared_skills.len() != hb.missing_shared_skills.len()
+        } else {
+            ha.missing_shared_skills != hb.missing_shared_skills
+        };
+        if missing_differs {
+            let (val_a, val_b) = if self.any_public {
+                (
+                    ha.missing_shared_skills.len().to_string(),
+                    hb.missing_shared_skills.len().to_string(),
+                )
+            } else {
+                symmetric_diff_summary(&ha.missing_shared_skills, &hb.missing_shared_skills)
+            };
+            self.unexpected_drift.push(DiffItem {
+                category: DiffCategory::UnexpectedDrift,
+                harness: Some(key.to_owned()),
+                field: "missing_shared_skills".to_owned(),
+                summary: format!(
+                    "{key} missing shared skills differ ({}: {val_a} vs {}: {val_b})",
+                    self.a.host_id, self.b.host_id
+                ),
+                host_a_value: val_a,
+                host_b_value: val_b,
+            });
+        }
+    }
+
+    fn compare_instructions(&mut self, key: &str, ha: &ReceiptHarness, hb: &ReceiptHarness) {
+        let gap_a = has_surface_gap(self.a, Some(key), "instructions");
+        let gap_b = has_surface_gap(self.b, Some(key), "instructions");
+        if gap_a || gap_b {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: Some(key.to_owned()),
+                field: "instructions".to_owned(),
+                host_a_value: if gap_a {
+                    "unverified".to_owned()
+                } else {
+                    format!("{} B", ha.instructions_bytes)
+                },
+                host_b_value: if gap_b {
+                    "unverified".to_owned()
+                } else {
+                    format!("{} B", hb.instructions_bytes)
+                },
+                summary: format!(
+                    "{key} instruction comparison incomplete due to read/protection gap on one host"
+                ),
+            });
+            return;
+        }
+
+        let (paths_a, paths_b): (Vec<String>, Vec<String>) = if self.any_public {
+            (
+                ha.instruction_paths
+                    .iter()
+                    .map(|p| redact_instruction_path_public(p))
+                    .collect(),
+                hb.instruction_paths
+                    .iter()
+                    .map(|p| redact_instruction_path_public(p))
+                    .collect(),
+            )
+        } else {
+            (ha.instruction_paths.clone(), hb.instruction_paths.clone())
+        };
+
+        if paths_a != paths_b {
+            self.unexpected_drift.push(DiffItem {
+                category: DiffCategory::UnexpectedDrift,
+                harness: Some(key.to_owned()),
+                field: "instruction_paths".to_owned(),
+                host_a_value: paths_a.join(", "),
+                host_b_value: paths_b.join(", "),
+                summary: format!(
+                    "{key} instruction paths differ ({}: [{}] vs {}: [{}])",
+                    self.a.host_id,
+                    paths_a.join(", "),
+                    self.b.host_id,
+                    paths_b.join(", ")
+                ),
+            });
+        }
+
+        if ha.instructions_bytes != hb.instructions_bytes {
+            self.unexpected_drift.push(DiffItem {
+                category: DiffCategory::UnexpectedDrift,
+                harness: Some(key.to_owned()),
+                field: "instructions_bytes".to_owned(),
+                host_a_value: format!("{} B", ha.instructions_bytes),
+                host_b_value: format!("{} B", hb.instructions_bytes),
+                summary: format!(
+                    "{key} instruction bytes differ ({} B on {} vs {} B on {})",
+                    ha.instructions_bytes, self.a.host_id, hb.instructions_bytes, self.b.host_id
+                ),
+            });
+        }
+    }
+
+    fn compare_harness(&mut self, key: &str) {
+        let (Some(ha), Some(hb)) = (self.a.harnesses.get(key), self.b.harnesses.get(key)) else {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: Some(key.to_owned()),
+                field: "presence".to_owned(),
+                host_a_value: self.a.harnesses.contains_key(key).to_string(),
+                host_b_value: self.b.harnesses.contains_key(key).to_string(),
+                summary: format!("{key} was not recorded in both receipts"),
+            });
+            return;
+        };
+
+        let root_gap_a = has_surface_gap(self.a, Some(key), "harness");
+        let root_gap_b = has_surface_gap(self.b, Some(key), "harness");
+        if root_gap_a || root_gap_b {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: Some(key.to_owned()),
+                field: "presence".to_owned(),
+                host_a_value: if root_gap_a {
+                    "unverified".to_owned()
+                } else {
+                    ha.detected.to_string()
+                },
+                host_b_value: if root_gap_b {
+                    "unverified".to_owned()
+                } else {
+                    hb.detected.to_string()
+                },
+                summary: format!(
+                    "{key} detection incomplete due to harness root read/protection gap on one host"
+                ),
+            });
+            return;
+        }
+
+        if ha.detected != hb.detected {
+            self.expected_differences.push(DiffItem {
+                category: DiffCategory::ExpectedDifference,
+                harness: Some(key.to_owned()),
+                field: "detected".to_owned(),
+                host_a_value: ha.detected.to_string(),
+                host_b_value: hb.detected.to_string(),
+                summary: format!(
+                    "{key} is installed on one host only ({}={}, {}={})",
+                    self.a.host_id, ha.detected, self.b.host_id, hb.detected
+                ),
+            });
+            return;
+        }
+        if !ha.detected {
+            return;
+        }
+
+        self.compare_instructions(key, ha, hb);
+        self.compare_mcp(key, ha, hb);
+        self.compare_skills(key, ha, hb);
+    }
+}
+
+impl CompareAcc<'_> {
+    fn compare_shared_inventory(&mut self) {
+        let shared_gap_a = has_surface_gap(self.a, None, "shared-skills");
+        let shared_gap_b = has_surface_gap(self.b, None, "shared-skills");
+        if shared_gap_a || shared_gap_b {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: None,
+                field: "shared_skills".to_owned(),
+                host_a_value: if shared_gap_a {
+                    "unverified".to_owned()
+                } else {
+                    self.a.shared_skill_count.to_string()
+                },
+                host_b_value: if shared_gap_b {
+                    "unverified".to_owned()
+                } else {
+                    self.b.shared_skill_count.to_string()
+                },
+                summary:
+                    "shared skill comparison incomplete due to read/protection gap on one host"
+                        .to_owned(),
+            });
+            return;
+        }
+
+        if self.a.shared_skill_count != self.b.shared_skill_count {
+            self.unexpected_drift.push(DiffItem {
+                category: DiffCategory::UnexpectedDrift,
+                harness: None,
+                field: "shared_skill_count".to_owned(),
+                host_a_value: self.a.shared_skill_count.to_string(),
+                host_b_value: self.b.shared_skill_count.to_string(),
+                summary: format!(
+                    "shared skill inventory differs ({} on {} vs {} on {})",
+                    self.a.shared_skill_count,
+                    self.a.host_id,
+                    self.b.shared_skill_count,
+                    self.b.host_id
+                ),
+            });
+        }
+        if self.a.auto_skill_count != self.b.auto_skill_count
+            || self.a.manual_skill_count != self.b.manual_skill_count
+        {
+            let val_a = format!(
+                "{} auto / {} manual",
+                self.a.auto_skill_count, self.a.manual_skill_count
+            );
+            let val_b = format!(
+                "{} auto / {} manual",
+                self.b.auto_skill_count, self.b.manual_skill_count
+            );
+            self.unexpected_drift.push(DiffItem {
+                category: DiffCategory::UnexpectedDrift,
+                harness: None,
+                field: "skill_invocation_split".to_owned(),
+                summary: format!(
+                    "shared skill auto/manual split differs ({}: {val_a} vs {}: {val_b})",
+                    self.a.host_id, self.b.host_id
+                ),
+                host_a_value: val_a,
+                host_b_value: val_b,
+            });
+        }
+    }
+    fn compare_finding_counts(&mut self) {
+        if self.a.finding_counts == self.b.finding_counts {
+            return;
+        }
+        let coverage_gap_a = has_any_coverage_gap(self.a);
+        let coverage_gap_b = has_any_coverage_gap(self.b);
+        if coverage_gap_a || coverage_gap_b {
+            self.unverified.push(DiffItem {
+                category: DiffCategory::Unverified,
+                harness: None,
+                field: "finding_counts".to_owned(),
+                host_a_value: if coverage_gap_a {
+                    "unverified".to_owned()
+                } else {
+                    format_finding_counts(&self.a.finding_counts)
+                },
+                host_b_value: if coverage_gap_b {
+                    "unverified".to_owned()
+                } else {
+                    format_finding_counts(&self.b.finding_counts)
+                },
+                summary:
+                    "finding-count comparison incomplete due to read/parse/protection gap on one host"
+                        .to_owned(),
+            });
+            return;
+        }
+        let val_a = format_finding_counts(&self.a.finding_counts);
+        let val_b = format_finding_counts(&self.b.finding_counts);
+        self.unexpected_drift.push(DiffItem {
             category: DiffCategory::UnexpectedDrift,
-            harness: Some(key.to_owned()),
-            field: "mcp_servers".to_owned(),
-            host_a_value: ha.mcp_servers.join(", "),
-            host_b_value: hb.mcp_servers.join(", "),
+            harness: None,
+            field: "finding_counts".to_owned(),
             summary: format!(
-                "{key} MCP servers differ ({}: [{}] vs {}: [{}])",
-                a.host_id,
-                ha.mcp_servers.join(", "),
-                b.host_id,
-                hb.mcp_servers.join(", ")
+                "finding counts differ ({}: [{val_a}] vs {}: [{val_b}])",
+                self.a.host_id, self.b.host_id
             ),
-        });
-    }
-
-    if ha.dedicated_skill_count != hb.dedicated_skill_count {
-        unexpected_drift.push(DiffItem {
-            category: DiffCategory::UnexpectedDrift,
-            harness: Some(key.to_owned()),
-            field: "dedicated_skill_count".to_owned(),
-            host_a_value: ha.dedicated_skill_count.to_string(),
-            host_b_value: hb.dedicated_skill_count.to_string(),
-            summary: format!(
-                "{key} dedicated skills differ ({} on {} vs {} on {})",
-                ha.dedicated_skill_count, a.host_id, hb.dedicated_skill_count, b.host_id
-            ),
-        });
-    }
-
-    if ha.missing_shared_skills != hb.missing_shared_skills {
-        unexpected_drift.push(DiffItem {
-            category: DiffCategory::UnexpectedDrift,
-            harness: Some(key.to_owned()),
-            field: "missing_shared_skills".to_owned(),
-            host_a_value: ha.missing_shared_skills.len().to_string(),
-            host_b_value: hb.missing_shared_skills.len().to_string(),
-            summary: format!(
-                "{key} missing shared skills differ ({} on {} vs {} on {})",
-                ha.missing_shared_skills.len(),
-                a.host_id,
-                hb.missing_shared_skills.len(),
-                b.host_id
-            ),
+            host_a_value: val_a,
+            host_b_value: val_b,
         });
     }
 }
@@ -1148,12 +1783,29 @@ fn compare_harness_entry(
 /// Compare two portable host receipts, separating unexpected drift from expected OS differences.
 #[must_use]
 pub fn compare_receipts(a: &ReceiptV1, b: &ReceiptV1) -> CompareReport {
-    let mut unexpected_drift = Vec::new();
-    let mut expected_differences = Vec::new();
-    let mut unverified = Vec::new();
+    let any_public = a.redaction == RedactionMode::Public || b.redaction == RedactionMode::Public;
+    let mut acc = CompareAcc {
+        a,
+        b,
+        any_public,
+        unexpected_drift: Vec::new(),
+        expected_differences: Vec::new(),
+        unverified: Vec::new(),
+    };
+
+    if any_public {
+        acc.unverified.push(DiffItem {
+            category: DiffCategory::Unverified,
+            harness: None,
+            field: "redaction".to_owned(),
+            host_a_value: format!("{:?}", a.redaction).to_ascii_lowercase(),
+            host_b_value: format!("{:?}", b.redaction).to_ascii_lowercase(),
+            summary: "public-redacted receipts omit MCP names, skill names, and non-standard paths; compare --redact peer receipts for identifier-level verification".to_owned(),
+        });
+    }
 
     if a.os != b.os || a.arch != b.arch {
-        expected_differences.push(DiffItem {
+        acc.expected_differences.push(DiffItem {
             category: DiffCategory::ExpectedDifference,
             harness: None,
             field: "platform".to_owned(),
@@ -1166,19 +1818,8 @@ pub fn compare_receipts(a: &ReceiptV1, b: &ReceiptV1) -> CompareReport {
         });
     }
 
-    if a.shared_skill_count != b.shared_skill_count {
-        unexpected_drift.push(DiffItem {
-            category: DiffCategory::UnexpectedDrift,
-            harness: None,
-            field: "shared_skill_count".to_owned(),
-            host_a_value: a.shared_skill_count.to_string(),
-            host_b_value: b.shared_skill_count.to_string(),
-            summary: format!(
-                "shared skill inventory differs ({} on {} vs {} on {})",
-                a.shared_skill_count, a.host_id, b.shared_skill_count, b.host_id
-            ),
-        });
-    }
+    acc.compare_shared_inventory();
+    acc.compare_finding_counts();
 
     let all_keys: BTreeSet<&str> = a
         .harnesses
@@ -1188,14 +1829,24 @@ pub fn compare_receipts(a: &ReceiptV1, b: &ReceiptV1) -> CompareReport {
         .collect();
 
     for key in all_keys {
-        compare_harness_entry(
-            key,
-            a,
-            b,
-            &mut unexpected_drift,
-            &mut expected_differences,
-            &mut unverified,
-        );
+        acc.compare_harness(key);
+    }
+
+    if !a.gaps.is_empty() || !b.gaps.is_empty() {
+        acc.unverified.push(DiffItem {
+            category: DiffCategory::Unverified,
+            harness: None,
+            field: "gaps".to_owned(),
+            host_a_value: a.gaps.len().to_string(),
+            host_b_value: b.gaps.len().to_string(),
+            summary: format!(
+                "unverified coverage gaps present ({} on {}, {} on {})",
+                a.gaps.len(),
+                a.host_id,
+                b.gaps.len(),
+                b.host_id
+            ),
+        });
     }
 
     CompareReport {
@@ -1205,8 +1856,8 @@ pub fn compare_receipts(a: &ReceiptV1, b: &ReceiptV1) -> CompareReport {
         captured_at_b: b.captured_at.clone(),
         os_a: a.os.clone(),
         os_b: b.os.clone(),
-        unexpected_drift,
-        expected_differences,
-        unverified,
+        unexpected_drift: acc.unexpected_drift,
+        expected_differences: acc.expected_differences,
+        unverified: acc.unverified,
     }
 }

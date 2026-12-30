@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{BufReader, ErrorKind};
+use std::path::{Component, Path, PathBuf};
 
 use instep_core::{
     EvidenceGrade, FindingKind, GapReason, HarnessId, HarnessSnapshot, HostSnapshot,
@@ -28,12 +29,102 @@ pub struct DiscoverOptions {
     pub host_id: String,
     pub captured_at: String,
     pub opencode_disable_claude_skills: bool,
+    pub codex_home: Option<PathBuf>,
+    pub pi_agent_dir: Option<PathBuf>,
+    pub copilot_home: Option<PathBuf>,
 }
 
 /// Reserved client-owned directories that must never be counted as shared skills.
 const RESERVED_SKILL_DIRS: &[&str] = &["synced", ".system", ".trash", ".staging"];
 
-/// Scan a host strictly read-only without reading any credential files or executing tools.
+/// Filenames of protected credential stores that Instep refuses to open, even through symlinks.
+const PROTECTED_FILENAMES: &[&str] = &[
+    "auth.json",
+    ".credentials.json",
+    "antigravity-oauth-token",
+    "mcp-auth.json",
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
+
+/// Directory components belonging to credential/key stores that Instep refuses to traverse.
+const PROTECTED_DIR_COMPONENTS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube"];
+
+/// Protected key/certificate extensions.
+const PROTECTED_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx"];
+
+enum PathSafety {
+    Clean { is_symlink: bool },
+    Missing,
+    BrokenSymlink,
+    Protected { resolved: String },
+    IoError(String),
+}
+
+enum SafeRead {
+    Ok(String),
+    Missing,
+    Protected { resolved: String },
+    IoError(String),
+}
+
+/// Mutable collectors shared during a single host discovery pass.
+struct ScanSink<'a> {
+    home: &'a Path,
+    leaks: &'a mut Vec<LeakObservation>,
+    gaps: &'a mut Vec<UnverifiedGap>,
+}
+
+impl ScanSink<'_> {
+    fn record_protected(
+        &mut self,
+        harness: Option<HarnessId>,
+        surface: &str,
+        path: &Path,
+        resolved: &str,
+    ) {
+        let norm = normalize_home_path(path, self.home);
+        self.leaks.push(LeakObservation {
+            kind: FindingKind::ProtectedPathRedirect,
+            severity: Severity::High,
+            consumer: harness,
+            source_owner: None,
+            path: norm.clone(),
+            bytes: 0,
+            adds_startup_weight: false,
+            summary: format!(
+                "refused to read {norm}: path resolves to protected target {resolved}"
+            ),
+            next_action: format!("remove or retarget symlink {norm} away from credential storage"),
+        });
+        self.gaps.push(UnverifiedGap {
+            harness,
+            surface: surface.to_owned(),
+            reason: GapReason::ProtectedTarget,
+            detail: format!("refused to open {norm}: resolves to protected credential store"),
+        });
+    }
+
+    fn record_read_error(
+        &mut self,
+        harness: Option<HarnessId>,
+        surface: &str,
+        path: &Path,
+        err: &str,
+    ) {
+        let norm = normalize_home_path(path, self.home);
+        self.gaps.push(UnverifiedGap {
+            harness,
+            surface: surface.to_owned(),
+            reason: GapReason::ReadError,
+            detail: format!("could not read {norm}: {err}"),
+        });
+    }
+}
+
+/// Scan a host strictly read-only without opening protected credential targets or executing tools.
 ///
 /// # Errors
 ///
@@ -44,19 +135,31 @@ pub fn discover_host(options: &DiscoverOptions) -> Result<HostSnapshot, Discover
     }
 
     let home = &options.home_dir;
-    let shared_skills = scan_shared_skills(home);
+    let mut host_gaps = Vec::new();
+    let mut leaks = Vec::new();
+    let shared_skills = {
+        let mut sink = ScanSink {
+            home,
+            leaks: &mut leaks,
+            gaps: &mut host_gaps,
+        };
+        scan_shared_skills(&mut sink)
+    };
+    let shared_names: BTreeSet<&str> = shared_skills.iter().map(|s| s.name.as_str()).collect();
 
     let mut harnesses = Vec::with_capacity(HarnessId::ALL.len());
     for harness in HarnessId::ALL {
-        harnesses.push(scan_harness(home, harness));
+        harnesses.push(scan_harness(options, harness, &shared_names, &mut leaks));
     }
 
-    let leaks = detect_leaks(
-        home,
-        &options.cwd,
-        &harnesses,
-        options.opencode_disable_claude_skills,
-    );
+    {
+        let mut sink = ScanSink {
+            home,
+            leaks: &mut leaks,
+            gaps: &mut host_gaps,
+        };
+        detect_leaks(options, &harnesses, &mut sink);
+    }
 
     Ok(HostSnapshot {
         host_id: options.host_id.clone(),
@@ -66,6 +169,7 @@ pub fn discover_host(options: &DiscoverOptions) -> Result<HostSnapshot, Discover
         shared_skills,
         harnesses,
         leaks,
+        host_gaps,
     })
 }
 
@@ -83,14 +187,169 @@ pub fn normalize_home_path(path: &Path, home: &Path) -> String {
     }
 }
 
-fn scan_shared_skills(home: &Path) -> Vec<SkillEntry> {
-    let root = home.join(".agents").join("skills");
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
+fn is_protected_path(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if PROTECTED_FILENAMES.contains(&lower.as_str()) || lower.starts_with(".env") {
+            return true;
+        }
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && PROTECTED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return true;
+    }
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp
+            && let Some(s) = seg.to_str()
+            && PROTECTED_DIR_COMPONENTS.contains(&s)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
+    if is_protected_path(path) {
+        return PathSafety::Protected {
+            resolved: normalize_home_path(path, home),
+        };
+    }
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return PathSafety::Missing,
+        Err(e) => return PathSafety::IoError(e.to_string()),
+    };
+
+    let is_symlink = meta.file_type().is_symlink();
+    if is_symlink {
+        match fs::read_link(path) {
+            Ok(target) => {
+                let raw_target = if target.is_absolute() {
+                    target
+                } else {
+                    path.parent().map_or(target.clone(), |p| p.join(&target))
+                };
+                if is_protected_path(&raw_target) {
+                    return PathSafety::Protected {
+                        resolved: normalize_home_path(&raw_target, home),
+                    };
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return PathSafety::Missing,
+            Err(e) => return PathSafety::IoError(e.to_string()),
+        }
+    }
+
+    match fs::canonicalize(path) {
+        Ok(canonical) => {
+            if is_protected_path(&canonical) {
+                PathSafety::Protected {
+                    resolved: normalize_home_path(&canonical, home),
+                }
+            } else {
+                PathSafety::Clean { is_symlink }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if is_symlink {
+                PathSafety::BrokenSymlink
+            } else {
+                PathSafety::Missing
+            }
+        }
+        Err(e) => PathSafety::IoError(e.to_string()),
+    }
+}
+
+fn safe_read_to_string(path: &Path, home: &Path) -> SafeRead {
+    match check_path_safety(path, home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => SafeRead::Missing,
+        PathSafety::Protected { resolved } => SafeRead::Protected { resolved },
+        PathSafety::IoError(err) => SafeRead::IoError(err),
+        PathSafety::Clean { .. } => match fs::read_to_string(path) {
+            Ok(text) => SafeRead::Ok(text),
+            Err(e) if e.kind() == ErrorKind::NotFound => SafeRead::Missing,
+            Err(e) => SafeRead::IoError(e.to_string()),
+        },
+    }
+}
+
+fn parse_skill_dir(
+    path: &Path,
+    name: &str,
+    harness: Option<HarnessId>,
+    surface: &str,
+    sink: &mut ScanSink<'_>,
+) -> Option<SkillEntry> {
+    let skill_md = path.join("SKILL.md");
+    let content = match safe_read_to_string(&skill_md, sink.home) {
+        SafeRead::Ok(text) => text,
+        SafeRead::Missing => return None,
+        SafeRead::Protected { resolved } => {
+            sink.record_protected(harness, surface, &skill_md, &resolved);
+            return None;
+        }
+        SafeRead::IoError(err) => {
+            sink.record_read_error(harness, surface, &skill_md, &err);
+            return None;
+        }
+    };
+
+    let (fm, body) = split_frontmatter(&content);
+    let manual_only = fm.is_some_and(frontmatter_disables_model_invocation);
+    let has_codex_manual_policy = check_codex_manual_policy(path, surface, sink);
+    let frontmatter_bytes = fm.map_or(0, |s| u64::try_from(s.len()).unwrap_or(u64::MAX));
+    let body_lines = u64::try_from(body.lines().count()).unwrap_or(u64::MAX);
+    let script_count = count_files_recursively(&path.join("scripts"), harness, surface, sink);
+    let has_unpinned_runner = mentions_unpinned_runner(&content);
+
+    Some(SkillEntry {
+        name: name.to_owned(),
+        canonical_path: normalize_home_path(path, sink.home),
+        manual_only,
+        has_codex_manual_policy,
+        frontmatter_bytes,
+        body_lines,
+        script_count,
+        has_unpinned_runner,
+    })
+}
+
+fn scan_shared_skills(sink: &mut ScanSink<'_>) -> Vec<SkillEntry> {
+    let root = sink.home.join(".agents").join("skills");
+    match check_path_safety(&root, sink.home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => return Vec::new(),
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(None, "shared-skills", &root, &resolved);
+            return Vec::new();
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(None, "shared-skills", &root, &err);
+            return Vec::new();
+        }
+        PathSafety::Clean { .. } => {}
+    }
+
+    let entries = match fs::read_dir(&root) {
+        Ok(rd) => rd,
+        Err(e) => {
+            sink.record_read_error(None, "shared-skills", &root, &e.to_string());
+            return Vec::new();
+        }
     };
 
     let mut skills = Vec::new();
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                sink.record_read_error(None, "shared-skills", &root, &e.to_string());
+                continue;
+            }
+        };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -98,29 +357,21 @@ fn scan_shared_skills(home: &Path) -> Vec<SkillEntry> {
         if name.starts_with('.') {
             continue;
         }
-        let skill_md = path.join("SKILL.md");
-        let Ok(content) = fs::read_to_string(&skill_md) else {
-            continue;
-        };
-
-        let (fm, body) = split_frontmatter(&content);
-        let manual_only = fm.is_some_and(frontmatter_disables_model_invocation);
-        let has_codex_manual_policy = check_codex_manual_policy(&path);
-        let frontmatter_bytes = fm.map_or(0, |s| u64::try_from(s.len()).unwrap_or(u64::MAX));
-        let body_lines = u64::try_from(body.lines().count()).unwrap_or(u64::MAX);
-        let script_count = count_files_recursively(&path.join("scripts"));
-        let has_unpinned_runner = mentions_unpinned_runner(&content);
-
-        skills.push(SkillEntry {
-            name: name.to_owned(),
-            canonical_path: normalize_home_path(&path, home),
-            manual_only,
-            has_codex_manual_policy,
-            frontmatter_bytes,
-            body_lines,
-            script_count,
-            has_unpinned_runner,
-        });
+        match check_path_safety(&path, sink.home) {
+            PathSafety::Missing | PathSafety::BrokenSymlink => continue,
+            PathSafety::Protected { resolved } => {
+                sink.record_protected(None, "shared-skills", &path, &resolved);
+                continue;
+            }
+            PathSafety::IoError(err) => {
+                sink.record_read_error(None, "shared-skills", &path, &err);
+                continue;
+            }
+            PathSafety::Clean { .. } => {}
+        }
+        if let Some(skill) = parse_skill_dir(&path, name, None, "shared-skills", sink) {
+            skills.push(skill);
+        }
     }
 
     skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -147,38 +398,172 @@ fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     }
 }
 
+fn strip_yaml_comment(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.starts_with('#') {
+        return "";
+    }
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        return trimmed;
+    }
+    let idx = trimmed
+        .find(" #")
+        .into_iter()
+        .chain(trimmed.find("\t#"))
+        .min();
+    match idx {
+        Some(pos) => trimmed.get(..pos).unwrap_or(trimmed).trim(),
+        None => trimmed,
+    }
+}
+
+fn parse_yaml_bool(value: &str) -> Option<bool> {
+    let cleaned = strip_yaml_comment(value)
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
+    match cleaned.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 fn frontmatter_disables_model_invocation(fm: &str) -> bool {
-    fm.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed == "disable-model-invocation: true"
-    })
+    for line in fm.lines() {
+        // Top-level YAML key only (zero leading indentation).
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once(':')
+            && key.trim() == "disable-model-invocation"
+        {
+            return parse_yaml_bool(val) == Some(true);
+        }
+    }
+    false
 }
 
-fn check_codex_manual_policy(skill_dir: &Path) -> bool {
+/// Parses `agents/openai.yaml` checking direct `policy.allow_implicit_invocation == false`
+/// while rejecting nested mappings (such as `policy.other.allow_implicit_invocation`)
+/// and honoring inline YAML comments (such as `policy: # comment`).
+fn codex_yaml_disables_implicit_invocation(content: &str) -> bool {
+    let mut in_policy_section = false;
+    let mut child_indent: Option<usize> = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len().saturating_sub(raw_line.trim_start().len());
+
+        if indent == 0 {
+            child_indent = None;
+            if let Some((key, val)) = trimmed.split_once(':') {
+                let k = key.trim();
+                let v = strip_yaml_comment(val);
+                if k == "policy" && v.is_empty() {
+                    in_policy_section = true;
+                    continue;
+                }
+            }
+            in_policy_section = false;
+            continue;
+        }
+
+        if !in_policy_section {
+            continue;
+        }
+
+        let expected = *child_indent.get_or_insert(indent);
+        if indent == expected
+            && let Some((key, val)) = trimmed.split_once(':')
+            && key.trim() == "allow_implicit_invocation"
+        {
+            return parse_yaml_bool(val) == Some(false);
+        }
+    }
+    false
+}
+
+fn check_codex_manual_policy(skill_dir: &Path, surface: &str, sink: &mut ScanSink<'_>) -> bool {
     let yaml_path = skill_dir.join("agents").join("openai.yaml");
-    let Ok(content) = fs::read_to_string(yaml_path) else {
-        return false;
-    };
-    content
-        .lines()
-        .any(|line| line.trim() == "allow_implicit_invocation: false")
+    match safe_read_to_string(&yaml_path, sink.home) {
+        SafeRead::Ok(content) => codex_yaml_disables_implicit_invocation(&content),
+        SafeRead::Missing => false,
+        SafeRead::Protected { resolved } => {
+            sink.record_protected(Some(HarnessId::Codex), surface, &yaml_path, &resolved);
+            false
+        }
+        SafeRead::IoError(err) => {
+            sink.record_read_error(Some(HarnessId::Codex), surface, &yaml_path, &err);
+            false
+        }
+    }
 }
 
-fn count_files_recursively(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+fn count_files_recursively(
+    dir: &Path,
+    harness: Option<HarnessId>,
+    surface: &str,
+    sink: &mut ScanSink<'_>,
+) -> u64 {
+    match check_path_safety(dir, sink.home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => return 0,
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(harness, surface, dir, &resolved);
+            return 0;
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(harness, surface, dir, &err);
+            return 0;
+        }
+        PathSafety::Clean { is_symlink: true } => {
+            // Never traverse symlinked scripts/ directories.
+            return 0;
+        }
+        PathSafety::Clean { is_symlink: false } => {}
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return 0,
+        Err(e) => {
+            sink.record_read_error(harness, surface, dir, &e.to_string());
+            return 0;
+        }
     };
+
     let mut count = 0_u64;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                sink.record_read_error(harness, surface, dir, &e.to_string());
+                continue;
+            }
+        };
         let path = entry.path();
+        match check_path_safety(&path, sink.home) {
+            PathSafety::Missing
+            | PathSafety::BrokenSymlink
+            | PathSafety::Clean { is_symlink: true } => continue,
+            PathSafety::Protected { resolved } => {
+                sink.record_protected(harness, surface, &path, &resolved);
+                continue;
+            }
+            PathSafety::IoError(err) => {
+                sink.record_read_error(harness, surface, &path, &err);
+                continue;
+            }
+            PathSafety::Clean { is_symlink: false } => {}
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
         if meta.is_dir() {
-            count = count.saturating_add(count_files_recursively(&path));
+            count = count.saturating_add(count_files_recursively(&path, harness, surface, sink));
         } else if meta.is_file() {
             count = count.saturating_add(1);
         }
@@ -194,37 +579,140 @@ fn mentions_unpinned_runner(content: &str) -> bool {
     })
 }
 
-fn scan_harness(home: &Path, harness: HarnessId) -> HarnessSnapshot {
-    let root = harness_config_dir(home, harness);
-    let detected = root.exists();
+fn codex_root(options: &DiscoverOptions) -> PathBuf {
+    options
+        .codex_home
+        .clone()
+        .unwrap_or_else(|| options.home_dir.join(".codex"))
+}
+
+fn pi_root(options: &DiscoverOptions) -> PathBuf {
+    options
+        .pi_agent_dir
+        .clone()
+        .unwrap_or_else(|| options.home_dir.join(".pi").join("agent"))
+}
+
+fn copilot_root(options: &DiscoverOptions) -> PathBuf {
+    options
+        .copilot_home
+        .clone()
+        .unwrap_or_else(|| options.home_dir.join(".copilot"))
+}
+
+fn harness_config_dir(options: &DiscoverOptions, harness: HarnessId) -> PathBuf {
+    let home = &options.home_dir;
+    match harness {
+        HarnessId::Claude => home.join(".claude"),
+        HarnessId::Codex => codex_root(options),
+        HarnessId::Antigravity => home.join(".gemini"),
+        HarnessId::Pi => pi_root(options),
+        HarnessId::OpenCode => home.join(".config").join("opencode"),
+        HarnessId::Copilot => copilot_root(options),
+        HarnessId::Grok => home.join(".grok"),
+        HarnessId::Cursor => home.join(".cursor"),
+    }
+}
+
+fn harness_instruction_paths(options: &DiscoverOptions, harness: HarnessId) -> Vec<PathBuf> {
+    let home = &options.home_dir;
+    match harness {
+        HarnessId::Claude => vec![home.join(".claude").join("CLAUDE.md")],
+        HarnessId::Codex => {
+            let root = codex_root(options);
+            vec![root.join("AGENTS.override.md"), root.join("AGENTS.md")]
+        }
+        HarnessId::Antigravity => vec![
+            home.join(".gemini").join("GEMINI.md"),
+            home.join(".gemini").join("AGENTS.md"),
+        ],
+        HarnessId::Pi => {
+            let root = pi_root(options);
+            vec![root.join("AGENTS.override.md"), root.join("AGENTS.md")]
+        }
+        HarnessId::OpenCode => vec![home.join(".config").join("opencode").join("AGENTS.md")],
+        HarnessId::Copilot => vec![copilot_root(options).join("copilot-instructions.md")],
+        HarnessId::Grok => vec![home.join(".grok").join("AGENTS.md")],
+        HarnessId::Cursor => Vec::new(),
+    }
+}
+
+fn harness_skills_dir(options: &DiscoverOptions, harness: HarnessId) -> PathBuf {
+    let home = &options.home_dir;
+    match harness {
+        HarnessId::Claude => home.join(".claude").join("skills"),
+        HarnessId::Codex => codex_root(options).join("skills"),
+        HarnessId::Antigravity => home.join(".gemini").join("config").join("skills"),
+        HarnessId::Pi => pi_root(options).join("skills"),
+        HarnessId::OpenCode => home.join(".config").join("opencode").join("skills"),
+        HarnessId::Copilot => copilot_root(options).join("skills"),
+        HarnessId::Grok => home.join(".grok").join("skills"),
+        HarnessId::Cursor => home.join(".cursor").join("skills"),
+    }
+}
+
+fn scan_harness(
+    options: &DiscoverOptions,
+    harness: HarnessId,
+    shared_names: &BTreeSet<&str>,
+    leaks: &mut Vec<LeakObservation>,
+) -> HarnessSnapshot {
+    let home = &options.home_dir;
+    let root = harness_config_dir(options, harness);
 
     let mut instructions = Vec::new();
     let mut dedicated_skills = BTreeSet::new();
+    let mut dedicated_only_skills = Vec::new();
     let mut reserved_dirs = BTreeSet::new();
     let mut broken_skill_links = Vec::new();
     let mut mcp_servers = Vec::new();
     let mut gaps = Vec::new();
 
+    let detected = {
+        let mut sink = ScanSink {
+            home,
+            leaks,
+            gaps: &mut gaps,
+        };
+        match check_path_safety(&root, home) {
+            PathSafety::Clean { .. } => true,
+            PathSafety::Missing | PathSafety::BrokenSymlink => false,
+            PathSafety::Protected { resolved } => {
+                sink.record_protected(Some(harness), "harness", &root, &resolved);
+                false
+            }
+            PathSafety::IoError(err) => {
+                sink.record_read_error(Some(harness), "harness", &root, &err);
+                false
+            }
+        }
+    };
+
     if detected {
-        for inst_path in harness_instruction_paths(home, harness) {
-            if let Some(entry) = inspect_instruction(&inst_path, home) {
+        let mut sink = ScanSink {
+            home,
+            leaks,
+            gaps: &mut gaps,
+        };
+
+        for inst_path in harness_instruction_paths(options, harness) {
+            if let Some(entry) = inspect_instruction(&inst_path, harness, &mut sink) {
                 instructions.push(entry);
             }
         }
 
-        let skills_root = harness_skills_dir(home, harness);
-        scan_dedicated_skill_dir(
-            &skills_root,
-            &mut dedicated_skills,
-            &mut reserved_dirs,
-            &mut broken_skill_links,
-        );
+        let skills_root = harness_skills_dir(options, harness);
+        let skill_scan = scan_dedicated_skill_dir(&skills_root, harness, shared_names, &mut sink);
+        dedicated_skills = skill_scan.dedicated;
+        dedicated_only_skills = skill_scan.dedicated_only;
+        reserved_dirs = skill_scan.reserved;
+        broken_skill_links = skill_scan.broken;
 
-        read_harness_mcp(home, harness, &mut mcp_servers, &mut gaps);
+        read_harness_mcp(options, harness, &mut mcp_servers, &mut sink);
 
         if harness == HarnessId::Cursor {
             gaps.push(UnverifiedGap {
-                harness,
+                harness: Some(harness),
                 surface: "user-rules".to_owned(),
                 reason: GapReason::AppManaged,
                 detail:
@@ -239,6 +727,7 @@ fn scan_harness(home: &Path, harness: HarnessId) -> HarnessSnapshot {
         detected,
         instructions,
         dedicated_skills,
+        dedicated_only_skills,
         reserved_dirs,
         broken_skill_links,
         mcp_servers,
@@ -246,139 +735,180 @@ fn scan_harness(home: &Path, harness: HarnessId) -> HarnessSnapshot {
     }
 }
 
-fn harness_config_dir(home: &Path, harness: HarnessId) -> PathBuf {
-    match harness {
-        HarnessId::Claude => home.join(".claude"),
-        HarnessId::Codex => home.join(".codex"),
-        HarnessId::Antigravity => home.join(".gemini"),
-        HarnessId::Pi => home.join(".pi").join("agent"),
-        HarnessId::OpenCode => home.join(".config").join("opencode"),
-        HarnessId::Copilot => home.join(".copilot"),
-        HarnessId::Grok => home.join(".grok"),
-        HarnessId::Cursor => home.join(".cursor"),
-    }
-}
-
-fn harness_instruction_paths(home: &Path, harness: HarnessId) -> Vec<PathBuf> {
-    match harness {
-        HarnessId::Claude => vec![home.join(".claude").join("CLAUDE.md")],
-        HarnessId::Codex => vec![
-            home.join(".codex").join("AGENTS.override.md"),
-            home.join(".codex").join("AGENTS.md"),
-        ],
-        HarnessId::Antigravity => vec![
-            home.join(".gemini").join("GEMINI.md"),
-            home.join(".gemini").join("AGENTS.md"),
-        ],
-        HarnessId::Pi => vec![
-            home.join(".pi").join("agent").join("AGENTS.override.md"),
-            home.join(".pi").join("agent").join("AGENTS.md"),
-        ],
-        HarnessId::OpenCode => vec![home.join(".config").join("opencode").join("AGENTS.md")],
-        HarnessId::Copilot => vec![home.join(".copilot").join("copilot-instructions.md")],
-        HarnessId::Grok => vec![home.join(".grok").join("AGENTS.md")],
-        HarnessId::Cursor => Vec::new(),
-    }
-}
-
-fn harness_skills_dir(home: &Path, harness: HarnessId) -> PathBuf {
-    match harness {
-        HarnessId::Claude => home.join(".claude").join("skills"),
-        HarnessId::Codex => home.join(".codex").join("skills"),
-        HarnessId::Antigravity => home.join(".gemini").join("config").join("skills"),
-        HarnessId::Pi => home.join(".pi").join("agent").join("skills"),
-        HarnessId::OpenCode => home.join(".config").join("opencode").join("skills"),
-        HarnessId::Copilot => home.join(".copilot").join("skills"),
-        HarnessId::Grok => home.join(".grok").join("skills"),
-        HarnessId::Cursor => home.join(".cursor").join("skills"),
-    }
-}
-
-fn inspect_instruction(path: &Path, home: &Path) -> Option<InstructionEntry> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    let norm_path = normalize_home_path(path, home);
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(path).ok();
-        let resolved_meta = fs::metadata(path);
-        match resolved_meta {
-            Ok(rm) => Some(InstructionEntry {
+fn inspect_instruction(
+    path: &Path,
+    harness: HarnessId,
+    sink: &mut ScanSink<'_>,
+) -> Option<InstructionEntry> {
+    let norm_path = normalize_home_path(path, sink.home);
+    match check_path_safety(path, sink.home) {
+        PathSafety::Missing => None,
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(Some(harness), "instructions", path, &resolved);
+            None
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(Some(harness), "instructions", path, &err);
+            None
+        }
+        PathSafety::BrokenSymlink => {
+            let target = fs::read_link(path).ok();
+            Some(InstructionEntry {
                 path: norm_path,
-                resolved_target: target.map(|t| normalize_home_path(&t, home)),
-                bytes: rm.len(),
-                grade: EvidenceGrade::OnDisk,
-                broken_symlink: false,
-            }),
-            Err(_) => Some(InstructionEntry {
-                path: norm_path,
-                resolved_target: target.map(|t| normalize_home_path(&t, home)),
+                resolved_target: target.map(|t| normalize_home_path(&t, sink.home)),
                 bytes: 0,
                 grade: EvidenceGrade::Missing,
                 broken_symlink: true,
-            }),
+            })
         }
-    } else if meta.is_file() {
-        Some(InstructionEntry {
-            path: norm_path,
-            resolved_target: None,
-            bytes: meta.len(),
-            grade: EvidenceGrade::OnDisk,
-            broken_symlink: false,
-        })
-    } else {
-        None
+        PathSafety::Clean { is_symlink } => {
+            let meta = match fs::metadata(path) {
+                Ok(m) => m,
+                Err(e) => {
+                    sink.record_read_error(Some(harness), "instructions", path, &e.to_string());
+                    return None;
+                }
+            };
+            if !meta.is_file() {
+                return None;
+            }
+            let resolved_target = if is_symlink {
+                fs::read_link(path)
+                    .ok()
+                    .map(|t| normalize_home_path(&t, sink.home))
+            } else {
+                None
+            };
+            Some(InstructionEntry {
+                path: norm_path,
+                resolved_target,
+                bytes: meta.len(),
+                grade: EvidenceGrade::OnDisk,
+                broken_symlink: false,
+            })
+        }
     }
+}
+
+#[derive(Default)]
+struct SkillDirScan {
+    dedicated: BTreeSet<String>,
+    dedicated_only: Vec<SkillEntry>,
+    reserved: BTreeSet<String>,
+    broken: Vec<String>,
 }
 
 fn scan_dedicated_skill_dir(
     root: &Path,
-    dedicated: &mut BTreeSet<String>,
-    reserved: &mut BTreeSet<String>,
-    broken: &mut Vec<String>,
-) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
+    harness: HarnessId,
+    shared_names: &BTreeSet<&str>,
+    sink: &mut ScanSink<'_>,
+) -> SkillDirScan {
+    let mut scan = SkillDirScan::default();
+    match check_path_safety(root, sink.home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => return scan,
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(Some(harness), "skills", root, &resolved);
+            return scan;
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(Some(harness), "skills", root, &err);
+            return scan;
+        }
+        PathSafety::Clean { .. } => {}
+    }
+
+    let entries = match fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) => {
+            sink.record_read_error(Some(harness), "skills", root, &e.to_string());
+            return scan;
+        }
     };
-    for entry in entries.flatten() {
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                sink.record_read_error(Some(harness), "skills", root, &e.to_string());
+                continue;
+            }
+        };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if RESERVED_SKILL_DIRS.contains(&name) {
-            reserved.insert(name.to_owned());
+            scan.reserved.insert(name.to_owned());
             continue;
         }
         if name.starts_with('.') {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            if path.join("SKILL.md").is_file() {
-                dedicated.insert(name.to_owned());
-            } else if fs::metadata(&path).is_err() {
-                broken.push(name.to_owned());
+
+        match check_path_safety(&path, sink.home) {
+            PathSafety::Missing => continue,
+            PathSafety::BrokenSymlink => {
+                scan.broken.push(name.to_owned());
+                continue;
             }
-        } else if meta.is_dir() && path.join("SKILL.md").is_file() {
-            dedicated.insert(name.to_owned());
+            PathSafety::Protected { resolved } => {
+                sink.record_protected(Some(harness), "skills", &path, &resolved);
+                continue;
+            }
+            PathSafety::IoError(err) => {
+                sink.record_read_error(Some(harness), "skills", &path, &err);
+                continue;
+            }
+            PathSafety::Clean { .. } => {}
+        }
+
+        let skill_md = path.join("SKILL.md");
+        match check_path_safety(&skill_md, sink.home) {
+            PathSafety::Missing | PathSafety::BrokenSymlink => continue,
+            PathSafety::Protected { resolved } => {
+                sink.record_protected(Some(harness), "skills", &skill_md, &resolved);
+                continue;
+            }
+            PathSafety::IoError(err) => {
+                sink.record_read_error(Some(harness), "skills", &skill_md, &err);
+                continue;
+            }
+            PathSafety::Clean { .. } => {}
+        }
+
+        if shared_names.contains(name) {
+            if skill_md.is_file() {
+                scan.dedicated.insert(name.to_owned());
+            }
+        } else if let Some(skill_entry) =
+            parse_skill_dir(&path, name, Some(harness), "skills", sink)
+        {
+            scan.dedicated.insert(name.to_owned());
+            scan.dedicated_only.push(skill_entry);
         }
     }
-    broken.sort();
+    scan.broken.sort();
+    scan.dedicated_only.sort_by(|a, b| a.name.cmp(&b.name));
+    scan
 }
 
-/// Strictly allowlisted JSON projection for MCP server maps; ignores all other keys/secrets.
+/// Strictly allowlisted JSON projection for MCP server maps; ignores all unrelated keys.
 #[derive(Debug, Deserialize)]
 struct AllowlistedMcpJson {
     #[serde(rename = "mcpServers", default)]
     mcp_servers: BTreeMap<String, AllowlistedServer>,
 }
 
+/// Retains only transport presence flags, never storing command arguments, URLs, or headers.
 #[derive(Debug, Deserialize)]
 struct AllowlistedServer {
-    command: Option<String>,
-    url: Option<String>,
-    #[serde(rename = "serverUrl")]
-    server_url: Option<String>,
+    #[serde(default)]
+    command: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    url: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "serverUrl", default)]
+    server_url: Option<serde::de::IgnoredAny>,
     enabled: Option<bool>,
     exposure: Option<String>,
 }
@@ -401,16 +931,18 @@ enum AllowlistedOpenCodeMcp {
 struct AllowlistedOpenCodeServer {
     #[serde(rename = "type")]
     kind: Option<String>,
-    url: Option<String>,
+    #[serde(default)]
+    url: Option<serde::de::IgnoredAny>,
     enabled: Option<bool>,
 }
 
 fn read_harness_mcp(
-    home: &Path,
+    options: &DiscoverOptions,
     harness: HarnessId,
     out: &mut Vec<McpServerEntry>,
-    gaps: &mut Vec<UnverifiedGap>,
+    sink: &mut ScanSink<'_>,
 ) {
+    let home = &options.home_dir;
     match harness {
         HarnessId::Claude => {
             read_allowlisted_mcp_json(
@@ -418,7 +950,7 @@ fn read_harness_mcp(
                 harness,
                 McpExposure::Deferred,
                 out,
-                gaps,
+                sink,
             );
         }
         HarnessId::Antigravity => {
@@ -427,25 +959,25 @@ fn read_harness_mcp(
                 harness,
                 McpExposure::Direct,
                 out,
-                gaps,
+                sink,
             );
         }
         HarnessId::Pi => {
             read_allowlisted_mcp_json(
-                &home.join(".pi").join("agent").join("mcp.json"),
+                &pi_root(options).join("mcp.json"),
                 harness,
                 McpExposure::Codemode,
                 out,
-                gaps,
+                sink,
             );
         }
         HarnessId::Copilot => {
             read_allowlisted_mcp_json(
-                &home.join(".copilot").join("mcp-config.json"),
+                &copilot_root(options).join("mcp-config.json"),
                 harness,
                 McpExposure::Direct,
                 out,
-                gaps,
+                sink,
             );
         }
         HarnessId::Cursor => {
@@ -454,17 +986,17 @@ fn read_harness_mcp(
                 harness,
                 McpExposure::Direct,
                 out,
-                gaps,
+                sink,
             );
         }
         HarnessId::Codex => {
-            read_toml_mcp_servers(&home.join(".codex").join("config.toml"), harness, out, gaps);
+            read_toml_mcp_servers(&codex_root(options).join("config.toml"), harness, out, sink);
         }
         HarnessId::Grok => {
-            read_toml_mcp_servers(&home.join(".grok").join("config.toml"), harness, out, gaps);
+            read_toml_mcp_servers(&home.join(".grok").join("config.toml"), harness, out, sink);
         }
         HarnessId::OpenCode => {
-            read_opencode_mcp(home, out, gaps);
+            read_opencode_mcp(out, sink);
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -475,12 +1007,32 @@ fn read_allowlisted_mcp_json(
     harness: HarnessId,
     default_exposure: McpExposure,
     out: &mut Vec<McpServerEntry>,
-    gaps: &mut Vec<UnverifiedGap>,
+    sink: &mut ScanSink<'_>,
 ) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
+    match check_path_safety(path, sink.home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => return,
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(Some(harness), "mcp", path, &resolved);
+            return;
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(Some(harness), "mcp", path, &err);
+            return;
+        }
+        PathSafety::Clean { .. } => {}
+    }
+
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            sink.record_read_error(Some(harness), "mcp", path, &e.to_string());
+            return;
+        }
     };
-    match serde_json::from_str::<AllowlistedMcpJson>(&raw) {
+
+    // Streaming deserialization skips unrelated fields via serde::de::IgnoredAny without building a DOM.
+    match serde_json::from_reader::<_, AllowlistedMcpJson>(BufReader::new(file)) {
         Ok(parsed) => {
             for (name, srv) in parsed.mcp_servers {
                 let transport = if srv.command.is_some() {
@@ -505,11 +1057,14 @@ fn read_allowlisted_mcp_json(
             }
         }
         Err(_) => {
-            gaps.push(UnverifiedGap {
-                harness,
+            sink.gaps.push(UnverifiedGap {
+                harness: Some(harness),
                 surface: "mcp".to_owned(),
                 reason: GapReason::ParseError,
-                detail: "could not parse MCP JSON file".to_owned(),
+                detail: format!(
+                    "could not parse MCP JSON file {}",
+                    normalize_home_path(path, sink.home)
+                ),
             });
         }
     }
@@ -519,17 +1074,29 @@ fn read_toml_mcp_servers(
     path: &Path,
     harness: HarnessId,
     out: &mut Vec<McpServerEntry>,
-    gaps: &mut Vec<UnverifiedGap>,
+    sink: &mut ScanSink<'_>,
 ) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
+    let raw = match safe_read_to_string(path, sink.home) {
+        SafeRead::Ok(text) => text,
+        SafeRead::Missing => return,
+        SafeRead::Protected { resolved } => {
+            sink.record_protected(Some(harness), "mcp", path, &resolved);
+            return;
+        }
+        SafeRead::IoError(err) => {
+            sink.record_read_error(Some(harness), "mcp", path, &err);
+            return;
+        }
     };
     let Ok(doc) = raw.parse::<DocumentMut>() else {
-        gaps.push(UnverifiedGap {
-            harness,
+        sink.gaps.push(UnverifiedGap {
+            harness: Some(harness),
             surface: "mcp".to_owned(),
             reason: GapReason::ParseError,
-            detail: "could not parse TOML config".to_owned(),
+            detail: format!(
+                "could not parse TOML config {}",
+                normalize_home_path(path, sink.home)
+            ),
         });
         return;
     };
@@ -560,16 +1127,42 @@ fn read_toml_mcp_servers(
     }
 }
 
-fn read_opencode_mcp(home: &Path, out: &mut Vec<McpServerEntry>, gaps: &mut Vec<UnverifiedGap>) {
+fn read_opencode_mcp(out: &mut Vec<McpServerEntry>, sink: &mut ScanSink<'_>) {
     let candidates = [
-        home.join(".config").join("opencode").join("opencode.json"),
-        home.join(".config").join("opencode").join("opencode.jsonc"),
+        sink.home
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json"),
+        sink.home
+            .join(".config")
+            .join("opencode")
+            .join("opencode.jsonc"),
     ];
+    let parse_opts = jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        ..jsonc_parser::ParseOptions::default()
+    };
     for path in candidates {
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
+        let raw = match safe_read_to_string(&path, sink.home) {
+            SafeRead::Ok(text) => text,
+            SafeRead::Missing => continue,
+            SafeRead::Protected { resolved } => {
+                sink.record_protected(Some(HarnessId::OpenCode), "mcp", &path, &resolved);
+                return;
+            }
+            SafeRead::IoError(err) => {
+                sink.record_read_error(Some(HarnessId::OpenCode), "mcp", &path, &err);
+                return;
+            }
         };
-        if let Ok(parsed) = serde_json::from_str::<AllowlistedOpenCodeJson>(&raw) {
+        let parsed = jsonc_parser::parse_to_serde_value(&raw, &parse_opts)
+            .ok()
+            .flatten()
+            .and_then(|val| serde_json::from_value::<AllowlistedOpenCodeJson>(val).ok());
+
+        if let Some(parsed) = parsed {
             if let Some(mcp) = parsed.mcp {
                 let map = match mcp {
                     AllowlistedOpenCodeMcp::V2 { servers }
@@ -591,79 +1184,86 @@ fn read_opencode_mcp(home: &Path, out: &mut Vec<McpServerEntry>, gaps: &mut Vec<
                 }
             }
         } else {
-            gaps.push(UnverifiedGap {
-                harness: HarnessId::OpenCode,
+            sink.gaps.push(UnverifiedGap {
+                harness: Some(HarnessId::OpenCode),
                 surface: "mcp".to_owned(),
                 reason: GapReason::ParseError,
-                detail: "could not parse OpenCode config (JSONC comments supported in M1)"
-                    .to_owned(),
+                detail: format!(
+                    "could not parse OpenCode config {}",
+                    normalize_home_path(&path, sink.home)
+                ),
             });
         }
         return;
     }
 }
 
-fn detect_leaks(
-    home: &Path,
-    cwd: &Path,
-    harnesses: &[HarnessSnapshot],
-    opencode_disable_claude_skills: bool,
-) -> Vec<LeakObservation> {
-    let mut leaks = Vec::new();
-    let is_detected = |id: HarnessId| harnesses.iter().any(|h| h.harness == id && h.detected);
-
-    // 1. Grok compatibility rule leaks (~/.cursor/rules/*.mdc and ~/.claude/rules/*.md).
-    if is_detected(HarnessId::Grok) {
-        let (claude_rules_disabled, cursor_rules_disabled) = read_grok_compat_flags(home);
-        if !cursor_rules_disabled {
-            for (path, bytes) in list_files_with_ext(&home.join(".cursor").join("rules"), "mdc") {
-                let norm = normalize_home_path(&path, home);
-                leaks.push(LeakObservation {
-                    kind: FindingKind::CrossHarnessRuleLeak,
-                    severity: Severity::High,
-                    consumer: HarnessId::Grok,
-                    source_owner: Some(HarnessId::Cursor),
-                    path: norm.clone(),
-                    bytes,
-                    summary: format!(
-                        "Grok can inherit Cursor rule {norm} (~{} tok) unless [compat.cursor] rules = false",
-                        instep_core::estimate_tokens(bytes)
-                    ),
-                    next_action: "set `[compat.cursor] rules = false` in ~/.grok/config.toml or verify with `grok inspect --json`".to_owned(),
-                });
-            }
-        }
-        if !claude_rules_disabled {
-            for (path, bytes) in list_files_with_ext(&home.join(".claude").join("rules"), "md") {
-                let norm = normalize_home_path(&path, home);
-                leaks.push(LeakObservation {
-                    kind: FindingKind::CrossHarnessRuleLeak,
-                    severity: Severity::High,
-                    consumer: HarnessId::Grok,
-                    source_owner: Some(HarnessId::Claude),
-                    path: norm.clone(),
-                    bytes,
-                    summary: format!(
-                        "Grok can inherit Claude rule {norm} (~{} tok) unless [compat.claude] rules = false",
-                        instep_core::estimate_tokens(bytes)
-                    ),
-                    next_action: "set `[compat.claude] rules = false` in ~/.grok/config.toml".to_owned(),
-                });
-            }
+fn detect_grok_leaks(sink: &mut ScanSink<'_>) {
+    let (claude_rules_disabled, cursor_rules_disabled) = read_grok_compat_flags(sink.home);
+    if !cursor_rules_disabled {
+        let dir = sink.home.join(".cursor").join("rules");
+        for (path, bytes) in list_files_with_ext(&dir, "mdc", HarnessId::Grok, sink) {
+            let norm = normalize_home_path(&path, sink.home);
+            sink.leaks.push(LeakObservation {
+                kind: FindingKind::CrossHarnessRuleLeak,
+                severity: Severity::High,
+                consumer: Some(HarnessId::Grok),
+                source_owner: Some(HarnessId::Cursor),
+                path: norm.clone(),
+                bytes,
+                adds_startup_weight: true,
+                summary: format!(
+                    "Grok can inherit Cursor rule {norm} (~{} tok) unless [compat.cursor] rules = false",
+                    instep_core::estimate_tokens(bytes)
+                ),
+                next_action: "set `[compat.cursor] rules = false` in ~/.grok/config.toml or verify with `grok inspect --json`".to_owned(),
+            });
         }
     }
-
-    // 2. Copilot CLI loading ~/.claude/rules/*.md when launched from $HOME.
-    if is_detected(HarnessId::Copilot) {
-        for (path, bytes) in list_files_with_ext(&home.join(".claude").join("rules"), "md") {
-            let norm = normalize_home_path(&path, home);
-            leaks.push(LeakObservation {
+    if !claude_rules_disabled {
+        let dir = sink.home.join(".claude").join("rules");
+        for (path, bytes) in list_files_with_ext(&dir, "md", HarnessId::Grok, sink) {
+            let norm = normalize_home_path(&path, sink.home);
+            sink.leaks.push(LeakObservation {
                 kind: FindingKind::CrossHarnessRuleLeak,
-                severity: Severity::Medium,
-                consumer: HarnessId::Copilot,
+                severity: Severity::High,
+                consumer: Some(HarnessId::Grok),
                 source_owner: Some(HarnessId::Claude),
                 path: norm.clone(),
                 bytes,
+                adds_startup_weight: true,
+                summary: format!(
+                    "Grok can inherit Claude rule {norm} (~{} tok) unless [compat.claude] rules = false",
+                    instep_core::estimate_tokens(bytes)
+                ),
+                next_action: "set `[compat.claude] rules = false` in ~/.grok/config.toml".to_owned(),
+            });
+        }
+    }
+}
+
+fn detect_leaks(options: &DiscoverOptions, harnesses: &[HarnessSnapshot], sink: &mut ScanSink<'_>) {
+    let home = &options.home_dir;
+    let cwd = &options.cwd;
+    let is_detected = |id: HarnessId| harnesses.iter().any(|h| h.harness == id && h.detected);
+
+    if is_detected(HarnessId::Grok) {
+        detect_grok_leaks(sink);
+    }
+
+    if is_detected(HarnessId::Copilot) {
+        let cwd_is_home = fs::canonicalize(cwd).ok() == fs::canonicalize(home).ok();
+        let dir = home.join(".claude").join("rules");
+        for (path, bytes) in list_files_with_ext(&dir, "md", HarnessId::Copilot, sink) {
+            let norm = normalize_home_path(&path, home);
+            sink.leaks.push(LeakObservation {
+                kind: FindingKind::CrossHarnessRuleLeak,
+                severity: Severity::Medium,
+                consumer: Some(HarnessId::Copilot),
+                source_owner: Some(HarnessId::Claude),
+                path: norm.clone(),
+                bytes,
+                adds_startup_weight: cwd_is_home,
                 summary: format!(
                     "Copilot CLI discovers {norm} (~{} tok) as a repository rule when started in $HOME",
                     instep_core::estimate_tokens(bytes)
@@ -673,53 +1273,131 @@ fn detect_leaks(
         }
     }
 
-    // 3. OpenCode reading ~/.claude/skills/synced/ without OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1.
-    if is_detected(HarnessId::OpenCode)
-        && !opencode_disable_claude_skills
-        && home.join(".claude").join("skills").join("synced").is_dir()
-    {
-        leaks.push(LeakObservation {
-            kind: FindingKind::UnisolatedSkillInheritance,
-            severity: Severity::Medium,
-            consumer: HarnessId::OpenCode,
-            source_owner: Some(HarnessId::Claude),
-            path: "${HOME}/.claude/skills/synced".to_owned(),
-            bytes: 0,
-            summary: "OpenCode reads ~/.claude/skills natively and may inherit Claude account-synced skills".to_owned(),
-            next_action: "export OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1 in your shell environment".to_owned(),
-        });
-    }
-
-    // 4. Project CLAUDE.local.md shadowing project AGENTS.md without a CLAUDE.md import.
-    if is_detected(HarnessId::Claude) {
-        let project_agents = cwd.join("AGENTS.md");
-        let project_claude_local = cwd.join("CLAUDE.local.md");
-        let project_claude = cwd.join("CLAUDE.md");
-        if project_agents.is_file() && project_claude_local.is_file() {
-            let claude_imports_agents =
-                fs::read_to_string(&project_claude).is_ok_and(|s| s.contains("@AGENTS.md"));
-            if !claude_imports_agents {
-                let bytes = fs::metadata(&project_agents).map_or(0, |m| m.len());
-                leaks.push(LeakObservation {
-                    kind: FindingKind::ProjectInstructionShadowed,
-                    severity: Severity::High,
-                    consumer: HarnessId::Claude,
-                    source_owner: None,
-                    path: normalize_home_path(&project_agents, home),
-                    bytes,
-                    summary: "project CLAUDE.local.md can suppress Claude Code's automatic AGENTS.md fallback".to_owned(),
-                    next_action: "add `@AGENTS.md` to project CLAUDE.md or configure Claude to load both".to_owned(),
-                });
+    if is_detected(HarnessId::OpenCode) && !options.opencode_disable_claude_skills {
+        let synced_dir = home.join(".claude").join("skills").join("synced");
+        match check_path_safety(&synced_dir, home) {
+            PathSafety::Missing | PathSafety::BrokenSymlink => {}
+            PathSafety::Protected { resolved } => {
+                sink.record_protected(Some(HarnessId::OpenCode), "skills", &synced_dir, &resolved);
             }
+            PathSafety::IoError(err) => {
+                sink.record_read_error(Some(HarnessId::OpenCode), "skills", &synced_dir, &err);
+            }
+            PathSafety::Clean { .. } => match fs::metadata(&synced_dir) {
+                Ok(m) if m.is_dir() => {
+                    sink.leaks.push(LeakObservation {
+                        kind: FindingKind::UnisolatedSkillInheritance,
+                        severity: Severity::Medium,
+                        consumer: Some(HarnessId::OpenCode),
+                        source_owner: Some(HarnessId::Claude),
+                        path: "${HOME}/.claude/skills/synced".to_owned(),
+                        bytes: 0,
+                        adds_startup_weight: false,
+                        summary: "OpenCode reads ~/.claude/skills natively and may inherit Claude account-synced skills".to_owned(),
+                        next_action: "export OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1 in your shell environment".to_owned(),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => sink.record_read_error(
+                    Some(HarnessId::OpenCode),
+                    "skills",
+                    &synced_dir,
+                    &e.to_string(),
+                ),
+            },
         }
     }
 
-    leaks
+    if is_detected(HarnessId::Claude) {
+        detect_project_claude_shadow(cwd, sink);
+    }
+}
+
+fn check_project_file_len(path: &Path, sink: &mut ScanSink<'_>) -> Option<u64> {
+    match check_path_safety(path, sink.home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => None,
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(Some(HarnessId::Claude), "instructions", path, &resolved);
+            None
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(Some(HarnessId::Claude), "instructions", path, &err);
+            None
+        }
+        PathSafety::Clean { .. } => match fs::metadata(path) {
+            Ok(m) if m.is_file() => Some(m.len()),
+            Ok(_) => None,
+            Err(e) => {
+                sink.record_read_error(
+                    Some(HarnessId::Claude),
+                    "instructions",
+                    path,
+                    &e.to_string(),
+                );
+                None
+            }
+        },
+    }
+}
+
+fn detect_project_claude_shadow(cwd: &Path, sink: &mut ScanSink<'_>) {
+    let project_agents = cwd.join("AGENTS.md");
+    let project_claude_local = cwd.join("CLAUDE.local.md");
+    let project_claude = cwd.join("CLAUDE.md");
+
+    let agents_bytes = check_project_file_len(&project_agents, sink);
+    let local_present = check_project_file_len(&project_claude_local, sink).is_some();
+
+    let Some(bytes) = agents_bytes else {
+        return;
+    };
+    if !local_present {
+        return;
+    }
+
+    let claude_imports_agents = match safe_read_to_string(&project_claude, sink.home) {
+        SafeRead::Ok(s) => s.contains("@AGENTS.md"),
+        SafeRead::Missing => false,
+        SafeRead::Protected { resolved } => {
+            sink.record_protected(
+                Some(HarnessId::Claude),
+                "instructions",
+                &project_claude,
+                &resolved,
+            );
+            false
+        }
+        SafeRead::IoError(err) => {
+            sink.record_read_error(
+                Some(HarnessId::Claude),
+                "instructions",
+                &project_claude,
+                &err,
+            );
+            false
+        }
+    };
+    if !claude_imports_agents {
+        sink.leaks.push(LeakObservation {
+            kind: FindingKind::ProjectInstructionShadowed,
+            severity: Severity::High,
+            consumer: Some(HarnessId::Claude),
+            source_owner: None,
+            path: normalize_home_path(&project_agents, sink.home),
+            bytes,
+            adds_startup_weight: false,
+            summary:
+                "project CLAUDE.local.md can suppress Claude Code's automatic AGENTS.md fallback"
+                    .to_owned(),
+            next_action: "add `@AGENTS.md` to project CLAUDE.md or configure Claude to load both"
+                .to_owned(),
+        });
+    }
 }
 
 fn read_grok_compat_flags(home: &Path) -> (bool, bool) {
     let path = home.join(".grok").join("config.toml");
-    let Ok(raw) = fs::read_to_string(path) else {
+    let SafeRead::Ok(raw) = safe_read_to_string(&path, home) else {
         return (false, false);
     };
     let Ok(doc) = raw.parse::<DocumentMut>() else {
@@ -741,18 +1419,63 @@ fn read_grok_compat_flags(home: &Path) -> (bool, bool) {
     (claude_disabled, cursor_disabled)
 }
 
-fn list_files_with_ext(dir: &Path, ext: &str) -> Vec<(PathBuf, u64)> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+fn list_files_with_ext(
+    dir: &Path,
+    ext: &str,
+    harness: HarnessId,
+    sink: &mut ScanSink<'_>,
+) -> Vec<(PathBuf, u64)> {
+    match check_path_safety(dir, sink.home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => return Vec::new(),
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(Some(harness), "rules", dir, &resolved);
+            return Vec::new();
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(Some(harness), "rules", dir, &err);
+            return Vec::new();
+        }
+        PathSafety::Clean { .. } => {}
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            sink.record_read_error(Some(harness), "rules", dir, &e.to_string());
+            return Vec::new();
+        }
     };
+
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                sink.record_read_error(Some(harness), "rules", dir, &e.to_string());
+                continue;
+            }
+        };
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some(ext)
-            && let Ok(meta) = fs::metadata(&path)
-            && meta.is_file()
-        {
-            out.push((path, meta.len()));
+        if path.extension().and_then(|e| e.to_str()) != Some(ext) {
+            continue;
+        }
+        match check_path_safety(&path, sink.home) {
+            PathSafety::Missing | PathSafety::BrokenSymlink => continue,
+            PathSafety::Protected { resolved } => {
+                sink.record_protected(Some(harness), "rules", &path, &resolved);
+                continue;
+            }
+            PathSafety::IoError(err) => {
+                sink.record_read_error(Some(harness), "rules", &path, &err);
+                continue;
+            }
+            PathSafety::Clean { .. } => {}
+        }
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => out.push((path, meta.len())),
+            Ok(_) => {}
+            Err(e) => sink.record_read_error(Some(harness), "rules", &path, &e.to_string()),
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));

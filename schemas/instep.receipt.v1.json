@@ -18,7 +18,9 @@
         "auth_required",
         "cloud_managed",
         "missing_binary",
-        "parse_error"
+        "parse_error",
+        "read_error",
+        "protected_target"
       ],
       "type": "string"
     },
@@ -29,7 +31,7 @@
         "codex",
         "antigravity",
         "pi",
-        "open-code",
+        "opencode",
         "copilot",
         "grok",
         "cursor"
@@ -44,6 +46,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "dedicated_skills": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "detected": {
           "type": "boolean"
         },
@@ -55,6 +63,12 @@
         "evidence": {
           "$ref": "#/$defs/EvidenceGrade"
         },
+        "gap_reasons": {
+          "items": {
+            "$ref": "#/$defs/GapReason"
+          },
+          "type": "array"
+        },
         "instruction_paths": {
           "items": {
             "type": "string"
@@ -62,6 +76,11 @@
           "type": "array"
         },
         "instructions_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mcp_server_count": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -84,10 +103,13 @@
         "instruction_paths",
         "instructions_bytes",
         "dedicated_skill_count",
+        "dedicated_skills",
         "missing_shared_skills",
         "mcp_servers",
+        "mcp_server_count",
         "estimated_turn0_tokens",
-        "evidence"
+        "evidence",
+        "gap_reasons"
       ],
       "type": "object"
     },
@@ -106,7 +128,14 @@
           "type": "string"
         },
         "harness": {
-          "$ref": "#/$defs/HarnessId"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HarnessId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "reason": {
           "$ref": "#/$defs/GapReason"
@@ -116,7 +145,6 @@
         }
       },
       "required": [
-        "harness",
         "surface",
         "reason",
         "detail"
