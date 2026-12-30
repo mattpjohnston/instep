@@ -13,5 +13,5 @@ cargo run --quiet --locked -p instep-cli -- schema --out "$tmp_schema"
 diff -u schemas/instep.receipt.v1.json "$tmp_schema"
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/check scripts/project-check
+  shellcheck scripts/check
 fi
