@@ -1,0 +1,56 @@
+[workspace]
+members = [
+  "crates/instep-core",
+  "crates/instep-discover",
+  "crates/instep-cli",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0-dev"
+repository = "https://github.com/mattpjohnston/instep"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+instep-core = { path = "crates/instep-core" }
+instep-discover = { path = "crates/instep-discover" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+toml_edit = "0.25"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+dead_code = "deny"
+unreachable_pub = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+indexing_slicing = "deny"
+dbg_macro = "deny"
+float_cmp = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

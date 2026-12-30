@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cargo fmt --check
+cargo clippy --locked --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings
+cargo test --locked --workspace
+cargo build --locked --workspace
+
+tmp_schema=$(mktemp)
+trap 'rm -f "$tmp_schema"' EXIT
+cargo run --quiet --locked -p instep-cli -- schema --out "$tmp_schema"
+diff -u schemas/instep.receipt.v1.json "$tmp_schema"
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck scripts/check scripts/project-check
+fi

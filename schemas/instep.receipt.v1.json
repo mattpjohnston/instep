@@ -1,0 +1,200 @@
+{
+  "$defs": {
+    "EvidenceGrade": {
+      "description": "How strongly a fact about a harness was established.",
+      "enum": [
+        "reported",
+        "on-disk",
+        "missing",
+        "unverified"
+      ],
+      "type": "string"
+    },
+    "GapReason": {
+      "description": "Explicit reason why a surface could not be verified.",
+      "enum": [
+        "probe_not_run",
+        "app_managed",
+        "auth_required",
+        "cloud_managed",
+        "missing_binary",
+        "parse_error"
+      ],
+      "type": "string"
+    },
+    "HarnessId": {
+      "description": "Supported coding-agent harnesses.",
+      "enum": [
+        "claude",
+        "codex",
+        "antigravity",
+        "pi",
+        "open-code",
+        "copilot",
+        "grok",
+        "cursor"
+      ],
+      "type": "string"
+    },
+    "ReceiptHarness": {
+      "description": "Per-harness portable record stored inside `instep.receipt/v1`.",
+      "properties": {
+        "dedicated_skill_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detected": {
+          "type": "boolean"
+        },
+        "estimated_turn0_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evidence": {
+          "$ref": "#/$defs/EvidenceGrade"
+        },
+        "instruction_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "instructions_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mcp_servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "missing_shared_skills": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "detected",
+        "instruction_paths",
+        "instructions_bytes",
+        "dedicated_skill_count",
+        "missing_shared_skills",
+        "mcp_servers",
+        "estimated_turn0_tokens",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "RedactionMode": {
+      "description": "Redaction level for exported host receipts.",
+      "enum": [
+        "public",
+        "peer"
+      ],
+      "type": "string"
+    },
+    "UnverifiedGap": {
+      "description": "Recorded coverage gap so missing evidence is never folded into zero.",
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "harness": {
+          "$ref": "#/$defs/HarnessId"
+        },
+        "reason": {
+          "$ref": "#/$defs/GapReason"
+        },
+        "surface": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "harness",
+        "surface",
+        "reason",
+        "detail"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Portable, `$HOME`-normalized host receipt (`instep.receipt/v1`).",
+  "properties": {
+    "arch": {
+      "type": "string"
+    },
+    "auto_skill_count": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "captured_at": {
+      "type": "string"
+    },
+    "finding_counts": {
+      "additionalProperties": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "object"
+    },
+    "gaps": {
+      "items": {
+        "$ref": "#/$defs/UnverifiedGap"
+      },
+      "type": "array"
+    },
+    "harnesses": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ReceiptHarness"
+      },
+      "type": "object"
+    },
+    "host_id": {
+      "type": "string"
+    },
+    "manual_skill_count": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "os": {
+      "type": "string"
+    },
+    "redaction": {
+      "$ref": "#/$defs/RedactionMode"
+    },
+    "schema": {
+      "type": "string"
+    },
+    "shared_skill_count": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema",
+    "captured_at",
+    "host_id",
+    "os",
+    "arch",
+    "redaction",
+    "shared_skill_count",
+    "auto_skill_count",
+    "manual_skill_count",
+    "harnesses",
+    "finding_counts",
+    "gaps"
+  ],
+  "title": "ReceiptV1",
+  "type": "object"
+}

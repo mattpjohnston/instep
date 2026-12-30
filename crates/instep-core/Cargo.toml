@@ -1,0 +1,15 @@
+[package]
+name = "instep-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure domain types, diagnostics, receipts, and host comparison for Instep"
+
+[lints]
+workspace = true
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
