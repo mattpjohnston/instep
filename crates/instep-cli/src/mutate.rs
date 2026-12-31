@@ -15,7 +15,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use instep_core::{
     HarnessId, LayerKind, ManifestInput, McpExposure, McpSpecTransport, ProjectionMode,
-    ResolvedSkillSource, SkillOrigin, is_valid_env_var_name, parse_manifest_toml, resolve_layers,
+    ResolvedSkillSource, SkillOrigin, is_valid_env_var_name, looks_like_inline_secret_value,
+    parse_manifest_toml, resolve_layers,
 };
 use instep_discover::{
     AdoptedMcpServer, DiscoverOptions, detect_installed_harnesses, discover_adoptable_mcp,
@@ -222,7 +223,7 @@ pub(crate) struct AddMcpArgs {
     #[arg(long, conflicts_with = "url", required_unless_present = "url")]
     pub(crate) command: Option<String>,
     /// Positional arguments passed to `--command` (repeatable).
-    #[arg(long = "arg", requires = "command")]
+    #[arg(long = "arg", requires = "command", allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
     /// Environment variable name referenced by stdio MCP (repeatable; variable name only, never value).
     #[arg(long = "env-ref", requires = "command")]
@@ -732,13 +733,13 @@ fn parse_header_env_pairs(pairs: &[String]) -> Result<BTreeMap<String, String>> 
     let mut map = BTreeMap::new();
     for entry in pairs {
         let Some((header, var)) = entry.split_once('=') else {
-            bail!("invalid --header-env '{entry}': expected '<Header>=<ENV_VAR>'");
+            bail!("invalid --header-env: expected '<Header>=<ENV_VAR>'");
         };
         let header = header.trim();
         let var = var.trim();
-        if header.is_empty() || !is_valid_env_var_name(var) {
+        if header.is_empty() || !is_valid_env_var_name(var) || looks_like_inline_secret_value(var) {
             bail!(
-                "invalid --header-env '{entry}': header must be non-empty and value must be a POSIX env var name (never a literal secret)"
+                "invalid --header-env for header '{header}': header must be non-empty and value must be a POSIX env var name (never a literal secret)"
             );
         }
         map.insert(header.to_owned(), var.to_owned());
@@ -1482,9 +1483,9 @@ fn run_add_mcp(cli: &Cli, args: &AddMcpArgs, stdout: &mut impl Write) -> Result<
         }
     } else if let Some(command) = &args.command {
         for var in &args.env_refs {
-            if !is_valid_env_var_name(var) {
+            if !is_valid_env_var_name(var) || looks_like_inline_secret_value(var) {
                 bail!(
-                    "invalid --env-ref '{var}': expected a POSIX environment variable name (never a literal secret)"
+                    "invalid --env-ref: expected a POSIX environment variable name (never a literal secret)"
                 );
             }
         }

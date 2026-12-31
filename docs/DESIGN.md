@@ -15,8 +15,8 @@ Every resource status carries one explicit grade:
 
 ## CLI output rules
 
-- **Streams.** Primary output goes to `stdout`. Warnings and actionable errors go to `stderr`.
-- **Machine parity.** Every inspection, planning, locking, review, and import command supports `--json`, emitting a single valid JSON object to `stdout` with no ANSI escapes and the exact same facts shown in human output.
+- **Streams.** Primary output goes to `stdout`. Warnings and actionable errors go to `stderr`. When `--json` is passed, `stderr` errors emit a single structured `instep.error/v1` JSON object (`schema`, `code`, `exit_code`, `message`, `next_action`).
+- **Machine parity.** Every command supports `--json`, emitting a single valid JSON object to `stdout` with no ANSI escapes and the exact same facts shown in human output. `instep status --json` aggregates host inspection, WAL state, planned drift, adoptable MCP servers, and prioritized `next_actions` in one read-only call.
 - **Calm formatting.** Right-align numeric measurements with their units (`~12,600 tok`). Mark estimates with `~`. Pair every exception tag (`MISSING`, `LEAK`, `CEILING`, `DUP-MCP`, `GAP`) with a plain text explanation so `NO_COLOR=1` and piped output stay legible. Escape control and hidden Unicode characters when printing untrusted filenames or paths.
 - **No decorative chrome.** No ASCII banners, spinning progress bars in non-TTY shells, or promotional upsells in errors or summaries.
 - **Explicit timestamps and coverage.** Every receipt and host comparison prints its UTC `captured_at` timestamp, host ID, and uncovered `gaps`. Cached peer comparisons in M2 will flag `STALE` with the capture age.
@@ -25,19 +25,19 @@ Every resource status carries one explicit grade:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean verdict, converged `plan`, or successful `receipt`/`schema`/`apply`/`rollback`/`lock`/`init --import` |
-| `1` | Actionable findings, missing resource, unexpected cross-host drift, or non-empty `plan` |
-| `2` | Usage error, invalid input, unsupported schema, policy or taint violation, overwrite refusal, or unapproved `update --review` findings |
-| `3` | Undetermined verdict caused by a missing input/client or unverified coverage gaps |
-| `4` | Concurrency or recovery state, such as a concurrent `~/.claude.json` modification, post-apply edit on `rollback`, superseded transaction, or unfinished WAL transaction requiring `apply --resume` or `rollback <txid>` |
+| `0` | Clean verdict, converged `status`/`plan`/`sync`, or successful `receipt`/`schema`/`apply`/`rollback`/`lock`/`init --import`/`adopt`/`add`/`remove`/`update`/`skill` |
+| `1` | Actionable findings, missing resource, unexpected cross-host drift, or pending drift in `status`, `plan`, or `sync --dry-run` |
+| `2` | Usage error, invalid input, unsupported schema, policy or taint violation, overwrite refusal, unowned conflict, or unapproved `update` security findings |
+| `3` | Undetermined verdict caused by a missing input/client, uncached `--offline` skill, or unverified coverage gaps |
+| `4` | Concurrency or recovery state, such as a concurrent `~/.claude.json` modification, post-apply edit on `rollback`, superseded transaction, or unfinished WAL transaction requiring `sync --resume` (`apply --resume`) or `rollback <txid>` |
 
 Export commands (`receipt`, `schema`) exit `0` when export succeeds even if the captured receipt records findings or coverage gaps so shell pipelines do not abort before `diff`.
 
 ## Failure and recovery semantics
 
-- **Read-only commands never mutate.** `scan`, `why`, `budget`, `diff`, `explain`, `plan`, and stdout `receipt`/`schema` perform zero filesystem writes. `init --import` writes only `profile.toml` and `local.toml` in `--out-dir` and refuses to overwrite existing files without `--force`.
-- **Non-TTY safety.** `update --review` never hangs waiting on `stdin` when `MEDIUM` or higher findings fire. It prints the structured report and exits `2` until the user passes `--approve`.
-- **Atomic WAL and verified rollback.** `apply` persists a secret-free WAL journal before swapping files or symlinks via temp-file plus `rename`. An interrupted apply leaves native JSON and TOML configs parseable and instructs the user to run `instep apply --resume` or `instep rollback <txid>`. Rollback refuses out-of-order reverts and refuses to overwrite post-apply user edits.
+- **Read-only commands never mutate.** `status`, `scan`, `why`, `budget`, `diff`, `explain`, `plan`, `sync --dry-run`, preview `adopt mcp`, and stdout `receipt`/`schema` perform zero filesystem writes. `init --import` writes only `profile.toml`, `local.toml`, and (when upstream skills are imported) starter `instep.lock` in `--out-dir` and refuses to overwrite existing files without `--force`.
+- **Non-TTY safety.** `update` and `add skill` never hang waiting on `stdin` when `MEDIUM` or higher findings fire. They print the structured report and exit `2` until the user passes `--approve`.
+- **Atomic WAL and verified rollback.** `sync` and `apply` persist a secret-free WAL journal before swapping files or symlinks via temp-file plus `rename`. An interrupted reconcile leaves native JSON and TOML configs parseable and instructs the caller to run `instep sync --resume` or `instep rollback <txid>`. Manifest mutation commands (`adopt --all`, `add`, `remove`, `update`) also preserve symlinked manifest targets and permissions and roll back touched manifests and lockfiles if a write or pre-WAL reconcile fails. Rollback refuses out-of-order reverts and refuses to overwrite post-apply user edits.
 
 ## Future dashboard direction (M2 and M3)
 

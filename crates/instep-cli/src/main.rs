@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod agent_ux;
 mod git_skills;
 mod mutate;
 
@@ -39,6 +40,10 @@ use instep_store::{
     validate_commit_sha, validate_source_url, verify_tree_against_lock,
 };
 
+use crate::agent_ux::{
+    SkillArgs, StatusArgs, SyncArgs, run_skill, run_status, run_sync, write_error_output,
+    write_usage_error_json,
+};
 use crate::git_skills::{SkillMaterializeContext, resolve_all_skills, resolve_cache_dir};
 use crate::mutate::{
     AddArgs, AdoptArgs, RemoveArgs, UpdateManifestArgs, run_add, run_adopt, run_remove,
@@ -71,6 +76,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Single-call read-only snapshot of host health, WAL state, planned drift, MCP adoption, and next actions.
+    Status(StatusArgs),
+    /// Reconcile manifests, lock-verified git skills, and all client projections atomically (or preview with `--dry-run`).
+    Sync(SyncArgs),
     /// Read-only x-ray of installed harnesses, missing skills, leaks, and Turn-0 weight.
     Scan,
     /// Import existing host setup read-only into starter `profile.toml` and `local.toml` files.
@@ -81,6 +90,8 @@ enum Command {
     Add(AddArgs),
     /// Remove a skill source, MCP server, managed file, or agent from your manifest and sync.
     Remove(RemoveArgs),
+    /// Install or print the bundled first-party `instep` agent skill (`SKILL.md`).
+    Skill(SkillArgs),
     /// Explain how one skill or instruction resolves across detected harnesses.
     Why {
         /// Skill name or instruction path fragment to inspect.
@@ -302,19 +313,38 @@ impl From<CliRedaction> for RedactionMode {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let json_requested = env::args_os().any(|arg| arg == "--json");
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            let mut stderr = io::stderr().lock();
+            if json_requested {
+                write_usage_error_json(&err.to_string(), &mut stderr);
+            } else {
+                let _ = err.print();
+            }
+            return ExitCode::from(2);
+        }
+    };
     match run(&cli) {
         Ok(code) => code,
         Err(err) => {
             let code = exit_code_for_error(&err);
             let mut stderr = io::stderr().lock();
-            let _ = writeln!(stderr, "error: {err:#}");
+            write_error_output(cli.json, &err, code, &mut stderr);
             ExitCode::from(code)
         }
     }
 }
 
-fn exit_code_for_error(err: &anyhow::Error) -> u8 {
+pub(crate) fn exit_code_for_error(err: &anyhow::Error) -> u8 {
     for cause in err.chain() {
         if let Some(edit_err) = cause.downcast_ref::<EditError>() {
             return match edit_err {
@@ -390,26 +420,14 @@ fn run(cli: &Cli) -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         }
-        Command::Scan => {
-            let snapshot = discover_host(&build_options(cli)?)?;
-            let report = diagnose(&snapshot);
-            if cli.json {
-                writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
-            } else {
-                render_scan(&report, &mut stdout)?;
-            }
-            if report.has_actionable_findings() {
-                Ok(ExitCode::from(1))
-            } else if report.has_unverified_gaps() {
-                Ok(ExitCode::from(3))
-            } else {
-                Ok(ExitCode::SUCCESS)
-            }
-        }
+        Command::Status(args) => run_status(cli, args, &mut stdout),
+        Command::Sync(args) => run_sync(cli, args, &mut stdout),
+        Command::Scan => run_scan_or_budget(cli, false, &mut stdout),
         Command::Init(args) => run_init(cli, args, &mut stdout),
         Command::Adopt(args) => run_adopt(cli, args, &mut stdout),
         Command::Add(args) => run_add(cli, args, &mut stdout),
         Command::Remove(args) => run_remove(cli, args, &mut stdout),
+        Command::Skill(args) => run_skill(cli, args, &mut stdout),
         Command::Why { resource, harness } => {
             let snapshot = discover_host(&build_options(cli)?)?;
             let report = explain(&snapshot, resource, *harness);
@@ -438,22 +456,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         Command::Rollback(args) => run_rollback(cli, args, &mut stdout),
         Command::Lock(args) => run_lock(cli, args, &mut stdout),
         Command::Update(args) => run_update(cli, args, &mut stdout),
-        Command::Budget => {
-            let snapshot = discover_host(&build_options(cli)?)?;
-            let report = diagnose(&snapshot);
-            if cli.json {
-                writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
-            } else {
-                render_budget(&report, &mut stdout)?;
-            }
-            if report.has_actionable_findings() {
-                Ok(ExitCode::from(1))
-            } else if report.has_unverified_gaps() {
-                Ok(ExitCode::from(3))
-            } else {
-                Ok(ExitCode::SUCCESS)
-            }
-        }
+        Command::Budget => run_scan_or_budget(cli, true, &mut stdout),
         Command::Receipt { out, redact } => {
             let snapshot = discover_host(&build_options(cli)?)?;
             let receipt = to_receipt(&snapshot, (*redact).into());
@@ -461,6 +464,25 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             write_or_print(out.as_ref(), &rendered, &mut stdout)?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn run_scan_or_budget(cli: &Cli, budget_only: bool, stdout: &mut impl Write) -> Result<ExitCode> {
+    let snapshot = discover_host(&build_options(cli)?)?;
+    let report = diagnose(&snapshot);
+    if cli.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else if budget_only {
+        render_budget(&report, stdout)?;
+    } else {
+        render_scan(&report, stdout)?;
+    }
+    if report.has_actionable_findings() {
+        Ok(ExitCode::from(1))
+    } else if report.has_unverified_gaps() {
+        Ok(ExitCode::from(3))
+    } else {
+        Ok(ExitCode::SUCCESS)
     }
 }
 
@@ -1464,7 +1486,11 @@ pub(crate) fn build_interpolation_vars(
     })
 }
 
-fn render_plan(plan: &ProjectionPlan, home: &Path, out: &mut impl Write) -> io::Result<()> {
+pub(crate) fn render_plan(
+    plan: &ProjectionPlan,
+    home: &Path,
+    out: &mut impl Write,
+) -> io::Result<()> {
     writeln!(
         out,
         "instep plan · schema: {} · mode: read-only",
@@ -1504,7 +1530,7 @@ fn jsonc_mcp_prefix(v2_servers_wrapper: bool, amp_mcp_key: bool) -> &'static str
     }
 }
 
-fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
+pub(crate) fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
     let norm = |p: &str| normalize_home_path(Path::new(p), home);
     match op {
         PlanOp::EnsureSymlink { dst, src, .. } => {

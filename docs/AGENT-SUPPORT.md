@@ -2,9 +2,9 @@
 
 Instep reports only what has been verified against documented or tested client versions. Unknown versions default to read-only inspection with explicit `unverified` or `on-disk` labels.
 
-## Shipped M0 and M1 coverage
+## Shipped M0, M1, and M1.5 coverage
 
-Instep inspects and projects user-level client paths (honoring `$CODEX_HOME`, `$PI_CODING_AGENT_DIR`, and `$COPILOT_HOME` when `--home` is not overridden) and supports repository-scoped manifests (`L4` `.agents/manifest.toml` and `L5` gitignored `.agents/manifest.local.toml`) anchored to `--cwd`.
+Instep inspects, adopts, and projects user-level client paths (honoring `$CODEX_HOME`, `$PI_CODING_AGENT_DIR`, and `$COPILOT_HOME` when `--home` is not overridden) and supports repository-scoped manifests (`L4` `.agents/manifest.toml` and `L5` gitignored `.agents/manifest.local.toml`) anchored to `--cwd`. Portable `[agents]` definitions project to Claude Code (`~/.claude/agents/<id>.md`), Codex (`$CODEX_HOME/agents/<id>.toml`), and OpenCode (`~/.config/opencode/agents/<id>.md`).
 
 | Client | Reference version | Global instructions | Skills | MCP config and M1 writer | Cross-client checks and quirks | Native CLI probe (M2) |
 | --- | --- | --- | --- | --- | --- | --- |

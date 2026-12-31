@@ -6,11 +6,11 @@ Instep separates observation, pure policy evaluation, structural editing, and co
 
 ```text
 crates/
-├── instep-core/      # Pure types, diagnostics, 6-layer L0-L5 manifest resolver, taint lattice, planner, and host-diff engine (no I/O, clock, or network)
-├── instep-discover/  # Read-only filesystem and allowlist config scanner, path normalizer, and `init --import` starter manifest generator
-├── instep-edit/      # Comment-preserving TOML/JSONC writers, strict-JSON key-slice + CAS guard for ~/.claude.json, ownership ledger, and secret-free WAL
+├── instep-core/      # Pure types, MCP secret-safety helpers, diagnostics, 6-layer L0-L5 manifest resolver, taint lattice, planner, and host-diff engine (no I/O, clock, or network)
+├── instep-discover/  # Read-only filesystem and allowlist config scanner, safe MCP adoption classifier, local skill resolver, path normalizer, and `init --import` starter manifest generator
+├── instep-edit/      # Comment-preserving TOML/JSONC writers, manifest `toml_edit` mutators, strict-JSON key-slice + CAS guard for ~/.claude.json, ownership ledger, and secret-free WAL
 ├── instep-store/     # Confined O_NOFOLLOW `agent-tree-v1` SHA-256 tree hashing, bare-mirror git store cache, read-only Codex overlays, `instep.lock/v1` verification, and SEC-001..SEC-010 security diff rules
-└── instep-cli/       # CLI argument parsing, human tables, JSON output, schema generator, and exit codes
+└── instep-cli/       # CLI argument parsing, agent-first `status`/`sync`/`adopt`/`add`/`remove`/`update`/`skill`, structured `instep.error/v1` stderr JSON, human tables, schema generator, and exit codes
 ```
 
 Later milestones add `instep-probes` for opt-in native CLI and read-only MCP `tools/list` probes (M2) and `instep-sync` for signed pairing and Cloudflare relay transport (M2 and M3). No crate exists before it owns real code and a distinct dependency boundary.
@@ -31,7 +31,7 @@ Later milestones add `instep-probes` for opt-in native CLI and read-only MCP `to
 
 - **Protected paths refused before opening.** `auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, `secrets.json`, any `.env*` file (including `.envrc`), SSH private keys (`id_rsa`, `id_ed25519`, `id_ecdsa`), key/certificate extensions (`*.pem`, `*.key`, `*.p12`, `*.pfx`), and credential directories (`.ssh/`, `.aws/`, `.gnupg/`, `.kube/`). Every file and directory checks both raw symlink targets and canonical resolution before opening or traversing.
 - **Allowlist parsing for mixed files.** JSON MCP configs (including `~/.claude.json` and `~/.t3/userdata/settings.json`) stream through `serde_json::from_reader` with `serde::de::IgnoredAny` for unrelated keys and secret-bearing fields. TOML (`config.toml`) and JSONC (`opencode.json[c]`, `~/.config/amp/settings.json[c]`) retain only server names, transport/enabled flags, and `[compat.*]` booleans.
-- **Read-only host importer (`import.rs`).** Powers `instep init --import`. Reads `~/.agents/.skill-lock.json`, git-tracked skill symlinks, instruction symlinks, and client configs without modifying client files. Groups upstream skills by `(sourceUrl, commit)` while preserving renames, collapses git-tracked symlinks into tracked local blocks, routes untracked local skills to `L3` (`local.toml`), rejects credential-bearing URLs and token-injection paths into the conflict queue, queues unmanaged instruction files and existing MCP servers explicitly, and validates generated TOML with `parse_manifest_toml` before returning.
+- **Read-only host importer and MCP adoption (`import.rs`, `mcp_adopt.rs`).** Powers `instep init --import` and `instep adopt mcp`. Reads `~/.agents/.skill-lock.json`, git-tracked skill symlinks, supporting `~/.agents/*.md` files, instruction symlinks, client agent definitions, and client MCP configs without modifying client files. Groups upstream skills by `(sourceUrl, commit)` while preserving renames, collapses git-tracked symlinks into tracked local blocks, routes untracked local skills to `L3` (`local.toml`), adopts clean secret-free remote OAuth HTTP and harness-syntax env-ref stdio MCP servers, queues literal secrets, conflicting exposures, legacy layouts, and credential URLs as conflicts without allocating or echoing secret values, and validates generated TOML with `parse_manifest_toml` before returning.
 
 ## Structural edit engine and WAL (`instep-edit`)
 

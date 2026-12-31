@@ -20,6 +20,7 @@ instep-core.workspace = true
 instep-discover.workspace = true
 instep-edit.workspace = true
 instep-store.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

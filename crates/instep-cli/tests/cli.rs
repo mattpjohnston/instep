@@ -6621,3 +6621,325 @@ fn cli_layered_same_target_file_preserves_local_override_in_both_orders_and_json
     );
     Ok(())
 }
+
+#[cfg(unix)]
+fn json_ptr_str<'a>(v: &'a serde_json::Value, p: &str) -> Option<&'a str> {
+    v.pointer(p).and_then(serde_json::Value::as_str)
+}
+
+#[cfg(unix)]
+fn json_get_str<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(serde_json::Value::as_str)
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_status_sync_and_next_actions_cover_unconfigured_drift_converged_and_wal() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    write_file(&home.join(".agents/AGENTS.md"), "# Shared rules\n")?;
+    link(
+        &home.join(".agents/AGENTS.md"),
+        &home.join(".claude/CLAUDE.md"),
+    )?;
+    write_file(
+        &home.join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill.\n---\n",
+    )?;
+    write_file(
+        &home.join(".claude.json"),
+        r#"{ "mcpServers": { "oauth_srv": { "url": "https://mcp.example/v1" } } }"#,
+    )?;
+
+    let run = |args: &[&str]| {
+        Command::new(instep_bin())
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .arg("--cwd")
+            .arg(&repo)
+            .arg("--state-dir")
+            .arg(&state)
+            .output()
+    };
+    let ps = json_ptr_str;
+    let pb = |v: &serde_json::Value, p: &str| v.pointer(p).and_then(serde_json::Value::as_bool);
+    let pu = |v: &serde_json::Value, p: &str| v.pointer(p).and_then(serde_json::Value::as_u64);
+
+    // Unconfigured host: status --json exits 1, zero writes, recommends `instep init --import`.
+    let before = snapshot_tree(&home)?;
+    let st0 = run(&["status", "--json"])?;
+    assert_eq!(st0.status.code(), Some(1));
+    assert_eq!(before, snapshot_tree(&home)?);
+    let st0_json: serde_json::Value = serde_json::from_slice(&st0.stdout)?;
+    assert_eq!(ps(&st0_json, "/schema"), Some("instep.status/v1"));
+    assert_eq!(pb(&st0_json, "/manifests/configured"), Some(false));
+    assert_eq!(pu(&st0_json, "/mcp_adoption/adoptable_count"), Some(1));
+    assert_eq!(
+        ps(&st0_json, "/next_actions/0/command"),
+        Some("instep init --import")
+    );
+    assert_eq!(run(&["status"])?.status.code(), Some(1));
+
+    // Import then verify status recommends `instep sync` and filters managed MCP servers.
+    let init_out = Command::new(instep_bin())
+        .args(["init", "--import", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(init_out.status.code(), Some(0));
+    let st1 = run(&["status", "--json"])?;
+    assert_eq!(st1.status.code(), Some(1));
+    let st1_json: serde_json::Value = serde_json::from_slice(&st1.stdout)?;
+    assert_eq!(pb(&st1_json, "/manifests/configured"), Some(true));
+    assert_eq!(pb(&st1_json, "/plan/converged"), Some(false));
+    assert_eq!(pu(&st1_json, "/mcp_adoption/adoptable_count"), Some(0));
+    assert_eq!(
+        ps(&st1_json, "/next_actions/0/command"),
+        Some("instep sync")
+    );
+
+    // Dry-run sync exits 1 with zero writes; sync converges; second sync is a noop.
+    let before_sync = snapshot_tree(&home)?;
+    assert_eq!(
+        run(&["sync", "--dry-run", "--json"])?.status.code(),
+        Some(1)
+    );
+    assert_eq!(before_sync, snapshot_tree(&home)?);
+    let s1: serde_json::Value = serde_json::from_slice(&run(&["sync", "--json"])?.stdout)?;
+    assert_eq!(pb(&s1, "/noop"), Some(false));
+    let s2: serde_json::Value = serde_json::from_slice(&run(&["sync", "--json"])?.stdout)?;
+    assert_eq!(pb(&s2, "/noop"), Some(true));
+
+    // Converged status: plan.converged == true (exit 3 only for enabled MCP ProbeNotRun gap).
+    let st2 = run(&["status", "--json"])?;
+    assert_eq!(st2.status.code(), Some(3));
+    let st2_json: serde_json::Value = serde_json::from_slice(&st2.stdout)?;
+    assert_eq!(pb(&st2_json, "/plan/converged"), Some(true));
+
+    // Unfinished WAL -> exit 4 on both `status` and `sync` with structured `instep.error/v1`,
+    // then recover cleanly via `instep sync --resume --json`.
+    write_file(
+        &state.join("tx/tx-unfinished.json"),
+        r#"{"schema":"instep.tx/v1","txid":"tx-unfinished","sequence":99,"created_at":"2026-01-01T00:00:00Z","status":"prepared","completed_ops":0,"entries":[]}"#,
+    )?;
+    let st_wal = run(&["status", "--json"])?;
+    assert_eq!(st_wal.status.code(), Some(4));
+    let st_wal_json: serde_json::Value = serde_json::from_slice(&st_wal.stdout)?;
+    assert_eq!(ps(&st_wal_json, "/unfinished_tx"), Some("tx-unfinished"));
+    assert_eq!(
+        ps(&st_wal_json, "/next_actions/0/command"),
+        Some("instep sync --resume")
+    );
+    let sync_wal = run(&["sync", "--json"])?;
+    assert_eq!(sync_wal.status.code(), Some(4));
+    let err_json: serde_json::Value = serde_json::from_slice(&sync_wal.stderr)?;
+    assert_eq!(ps(&err_json, "/schema"), Some("instep.error/v1"));
+    assert_eq!(ps(&err_json, "/code"), Some("unfinished_transaction"));
+    let resumed = run(&["sync", "--resume", "--json"])?;
+    assert_eq!(resumed.status.code(), Some(0));
+    let resumed_json: serde_json::Value = serde_json::from_slice(&resumed.stdout)?;
+    assert_eq!(pb(&resumed_json, "/resumed"), Some(true));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_json_errors_emit_error_v1_and_bundled_skill_installs_cleanly() -> TestResult {
+    let skill_root =
+        fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/instep"))?;
+    let skill_text = fs::read_to_string(skill_root.join("SKILL.md"))?;
+    assert!(
+        skill_text.lines().count() < 80,
+        "bundled SKILL.md should stay under 80 lines"
+    );
+    let hashed = instep_store::hash_skill_tree(&skill_root)?;
+    assert!(hashed.tree_digest.starts_with("agent-tree-v1:sha256:"));
+    let empty = TempDir::new()?;
+    let review = instep_store::diff_skill_trees(empty.path(), &skill_root, None)?;
+    assert!(
+        !review.requires_approval(),
+        "bundled skill must pass SEC-001..SEC-010 cleanly"
+    );
+
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+
+    let run = |args: &[&str]| {
+        Command::new(instep_bin())
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .arg("--cwd")
+            .arg(&repo)
+            .output()
+    };
+    let gs = json_get_str;
+    let gb = |v: &serde_json::Value, k: &str| v.get(k).and_then(serde_json::Value::as_bool);
+
+    let bad_flag = run(&["sync", "--unknown-flag", "--json"])?;
+    assert_eq!(bad_flag.status.code(), Some(2));
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_flag.stderr)?;
+    assert_eq!(gs(&bad_json, "schema"), Some("instep.error/v1"));
+    assert_eq!(gs(&bad_json, "code"), Some("usage_error"));
+
+    let missing = run(&["sync", "--dry-run", "--json"])?;
+    assert_eq!(missing.status.code(), Some(3));
+    let miss_json: serde_json::Value = serde_json::from_slice(&missing.stderr)?;
+    assert_eq!(gs(&miss_json, "code"), Some("missing_input"));
+
+    let prot = run(&["skill", "install", "--target", "~/.ssh/instep", "--json"])?;
+    assert_eq!(prot.status.code(), Some(2));
+    let prot_json: serde_json::Value = serde_json::from_slice(&prot.stderr)?;
+    assert_eq!(gs(&prot_json, "code"), Some("protected_target"));
+
+    let plain_err = run(&["sync", "--dry-run"])?;
+    assert_eq!(plain_err.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&plain_err.stderr).starts_with("error:"));
+
+    let shown = run(&["skill", "show", "--json"])?;
+    assert_eq!(shown.status.code(), Some(0));
+    let shown_json: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(gs(&shown_json, "content"), Some(skill_text.as_str()));
+
+    let inst1 = run(&["skill", "install", "--json"])?;
+    assert_eq!(inst1.status.code(), Some(0));
+    let inst1_json: serde_json::Value = serde_json::from_slice(&inst1.stdout)?;
+    assert_eq!(gb(&inst1_json, "changed"), Some(true));
+    assert!(home.join(".agents/skills/instep/SKILL.md").exists());
+    assert!(home.join(".claude/skills/instep").exists());
+
+    let inst2 = run(&["skill", "install", "--json"])?;
+    assert_eq!(inst2.status.code(), Some(0));
+    let inst2_json: serde_json::Value = serde_json::from_slice(&inst2.stdout)?;
+    assert_eq!(gb(&inst2_json, "changed"), Some(false));
+
+    write_file(&home.join(".agents/skills/instep/SKILL.md"), "modified\n")?;
+    assert_eq!(run(&["skill", "install", "--json"])?.status.code(), Some(2));
+    assert_eq!(
+        run(&["skill", "install", "--force", "--json"])?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".agents/skills/instep/SKILL.md"))?,
+        skill_text
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_documented_hyphen_arg_status_prose_hint_and_secret_flag_redaction() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    write_file(&home.join(".agents/AGENTS.md"), "# Rules\n")?;
+    // Broken symlink with shell metacharacters must NEVER appear in `next_actions[].command`.
+    link(
+        &home.join("nonexistent"),
+        &home.join(".claude/skills/x; touch pwned"),
+    )?;
+
+    let run = |args: &[&str]| {
+        Command::new(instep_bin())
+            .args(args)
+            .arg("--home")
+            .arg(&home)
+            .arg("--cwd")
+            .arg(&repo)
+            .arg("--state-dir")
+            .arg(&state)
+            .output()
+    };
+
+    // Blocker 2: scan prose findings set `command: null` and place prose strictly in `hint`.
+    let st = run(&["status", "--json"])?;
+    assert_eq!(st.status.code(), Some(1));
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout)?;
+    let actions = st_json
+        .get("next_actions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing next_actions")?;
+    assert!(
+        actions.iter().all(|a| {
+            a.get("command")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|c| !c.contains("touch pwned"))
+        }),
+        "untrusted finding prose must never appear in next_actions[].command: {st_json}"
+    );
+    assert!(
+        actions.iter().any(|a| {
+            a.get("command").is_none()
+                && a.get("hint")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|h| h.contains("broken"))
+        }),
+        "finding prose must appear in hint with no command field: {st_json}"
+    );
+
+    // Blocker 1: exact documented `add mcp ... --arg -y --arg @linear/mcp` command succeeds.
+    let add = run(&[
+        "add",
+        "mcp",
+        "linear",
+        "--command",
+        "npx",
+        "--arg",
+        "-y",
+        "--arg",
+        "@linear/mcp",
+        "--env-ref",
+        "LINEAR_API_KEY",
+        "--json",
+    ])?;
+    assert_eq!(
+        add.status.code(),
+        Some(0),
+        "documented hyphen --arg command failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let profile = fs::read_to_string(home.join(".config/instep/profile.toml"))?;
+    assert!(profile.contains(r#"args = ["-y", "@linear/mcp"]"#));
+
+    // Secret-bearing --env-ref / --header-env errors never echo the literal secret value.
+    let bad_env = run(&[
+        "add",
+        "mcp",
+        "bad",
+        "--command",
+        "demo",
+        "--env-ref",
+        "sk-live-CANARY-999",
+        "--json",
+    ])?;
+    assert_eq!(bad_env.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad_env.stderr).contains("sk-live-CANARY-999"));
+
+    let bad_hdr = run(&[
+        "add",
+        "mcp",
+        "bad2",
+        "--url",
+        "https://mcp.example/v1",
+        "--header-env",
+        "Authorization=Bearer CANARY_888",
+        "--json",
+    ])?;
+    assert_eq!(bad_hdr.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad_hdr.stderr).contains("CANARY_888"));
+    Ok(())
+}

@@ -299,6 +299,7 @@ dependencies = [
  "instep-discover",
  "instep-edit",
  "instep-store",
+ "serde",
  "serde_json",
  "tempfile",
 ]
