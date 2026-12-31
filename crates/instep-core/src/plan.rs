@@ -1070,7 +1070,12 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn project_files(&mut self, profile: &ResolvedProfile) {
-        for file in profile.files.values() {
+        let mut files: Vec<_> = profile.files.values().collect();
+        files.sort_by(|a, b| {
+            (a.provenance.winning_layer, a.id.as_str())
+                .cmp(&(b.provenance.winning_layer, b.id.as_str()))
+        });
+        for file in files {
             let is_repo_scoped = file.provenance.winning_layer.is_repo_scoped();
             let Some(src) = anchor_plan_path(
                 &file.source,

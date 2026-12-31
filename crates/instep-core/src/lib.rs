@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod manifest;
+pub mod mcp_safety;
 pub mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +20,11 @@ pub use manifest::{
     ResolvedProfile, ResolvedSkillSource, ResourceKind, ShadowedEntry, SkillOrigin,
     SkillSourceSpec, SkippedEntry, Taint, collect_referenced_bins, expand_tokens,
     explain_layered_resource, parse_manifest_toml, resolve_layers,
+};
+pub use mcp_safety::{
+    extract_dollar_env_ref, extract_opencode_env_ref, is_valid_env_var_name,
+    looks_like_inline_secret_value, normalize_env_ref_name, stdio_args_contain_secret_like_value,
+    url_has_embedded_credentials,
 };
 pub use plan::{
     JsoncMcpLayout, LEDGER_SCHEMA_V1, MaterializedSkill, OwnedKind, OwnedPath, OwnershipLedger,

@@ -21,6 +21,6 @@ instep-discover.workspace = true
 instep-edit.workspace = true
 instep-store.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true

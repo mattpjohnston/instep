@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cas;
+pub mod manifest_edit;
 pub mod structural;
 pub mod wal;
 
@@ -27,6 +28,11 @@ pub use cas::{
     ensure_not_protected_target, ensure_not_reserved_skill_dir, ensure_safe_source_path,
     is_mixed_state_path, is_protected_credential_path, path_to_posix, read_utf8_with_fingerprint,
     sha256_hex, snapshot_file_fingerprint, verify_fingerprint_unchanged,
+};
+pub use manifest_edit::{
+    FileManifestEdit, McpManifestEdit, RemovableResourceKind, SkillManifestEdit,
+    manifest_remove_resource, manifest_update_skill_ref, manifest_upsert_file, manifest_upsert_mcp,
+    manifest_upsert_skill,
 };
 pub use structural::{
     CODEX_MANUAL_SIDECAR_YAML, ExistingMcpEntry, ManagedMcpState, codex_sidecar_already_converged,

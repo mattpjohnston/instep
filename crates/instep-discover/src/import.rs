@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use instep_core::{
     HarnessId, HostFacts, HostSnapshot, InterpolationVars, LayerKind, MANIFEST_SCHEMA_V1,
-    ManifestInput, McpTransport, normalize_plan_path, parse_manifest_toml, resolve_layers,
+    ManifestInput, McpExposure, McpSpecTransport, normalize_plan_path, parse_manifest_toml,
+    resolve_layers,
 };
 use instep_store::{
     InstepLock, LOCK_SCHEMA_V1, LockedSkill, hash_skill_tree, serialize_lock, validate_commit_sha,
@@ -23,9 +24,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use toml_edit::{Key, Value as TomlValue};
 
+use crate::mcp_adopt::{AdoptedMcpServer, discover_adoptable_mcp};
 use crate::{
     DiscoverError, DiscoverOptions, PathSafety, check_manifest_mixed_state, check_path_safety,
-    discover_host, find_git_root, harness_instruction_paths, harness_skills_dir,
+    codex_root, discover_host, find_git_root, harness_instruction_paths, harness_skills_dir,
     normalize_home_path, read_grok_compat_flags,
 };
 
@@ -86,6 +88,12 @@ pub struct ImportConflict {
 pub struct ImportSummary {
     pub detected_harnesses: Vec<HarnessId>,
     pub imported_instruction_rules: usize,
+    #[serde(default)]
+    pub imported_files: usize,
+    #[serde(default)]
+    pub imported_agents: usize,
+    #[serde(default)]
+    pub imported_mcp_servers: usize,
     pub imported_upstream_sources: usize,
     pub imported_upstream_skills: usize,
     pub imported_renames: usize,
@@ -132,6 +140,22 @@ struct ImportedInstruction {
     source: String,
     harnesses: Vec<HarnessId>,
     targets: BTreeMap<HarnessId, String>,
+}
+
+#[derive(Debug, Clone)]
+struct ImportedFileRule {
+    id: String,
+    source: String,
+    target: String,
+    local_only: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ImportedAgentRule {
+    id: String,
+    source: String,
+    harnesses: Vec<HarnessId>,
+    local_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +220,25 @@ pub fn import_host_setup_with_config_dir(
 
     let (profile_instructions, local_instructions) =
         collect_instructions(options, &snapshot, &local_dirs, &mut conflicts);
+    let (mut profile_files, mut local_files) =
+        collect_supporting_files(home, &local_dirs, &mut conflicts);
+    let (profile_agents, local_agents) = collect_agent_symlinks(
+        options,
+        &detected_harnesses,
+        &local_dirs,
+        &mut profile_files,
+        &mut local_files,
+    );
+    let mcp_report = discover_adoptable_mcp(options)?;
+    for conflict in mcp_report.conflicts {
+        conflicts.push(ImportConflict {
+            kind: ImportConflictKind::UnmanagedMcpServer,
+            path: conflict.path,
+            harness: conflict.harness,
+            detail: conflict.detail,
+            next_action: conflict.next_action,
+        });
+    }
     let skill_sets = collect_skills(home, &snapshot, &local_dirs, &mut conflicts);
     let hands_off_paths = collect_hands_off(options, &snapshot);
     let grok_compat = collect_grok_compat(home, &detected_harnesses);
@@ -209,14 +252,22 @@ pub fn import_host_setup_with_config_dir(
             .then_with(|| a.detail.cmp(&b.detail))
     });
 
-    let profile_toml = render_profile_toml(
-        &hands_off_paths,
-        &profile_instructions,
-        &skill_sets.upstream,
-        &skill_sets.git_symlinks,
+    let profile_toml = render_profile_toml(&ProfileImportSections {
+        hands_off: &hands_off_paths,
+        instructions: &profile_instructions,
+        files: &profile_files,
+        agents: &profile_agents,
+        mcp_servers: &mcp_report.adoptable,
+        upstream: &skill_sets.upstream,
+        git_symlinks: &skill_sets.git_symlinks,
         grok_compat,
+    });
+    let local_toml = render_local_toml(
+        &local_instructions,
+        &local_files,
+        &local_agents,
+        &skill_sets.local_private,
     );
-    let local_toml = render_local_toml(&local_instructions, &skill_sets.local_private);
 
     let expected_skill_blocks =
         skill_sets.upstream.len() + skill_sets.git_symlinks.len() + skill_sets.local_private.len();
@@ -228,50 +279,95 @@ pub fn import_host_setup_with_config_dir(
         expected_skill_blocks,
     )?;
 
-    let imported_upstream_skills: usize = skill_sets.upstream.iter().map(|s| s.include.len()).sum();
-    let imported_renames: usize = skill_sets
+    finalize_import_bundle(FinalizeImportInput {
+        profile_toml,
+        local_toml,
+        detected_harnesses,
+        imported_instruction_rules: profile_instructions.len() + local_instructions.len(),
+        imported_files: profile_files.len() + local_files.len(),
+        imported_agents: profile_agents.len() + local_agents.len(),
+        imported_mcp_servers: mcp_report.adoptable.len(),
+        skill_sets,
+        hands_off_paths,
+        conflicts,
+    })
+}
+
+struct FinalizeImportInput {
+    profile_toml: String,
+    local_toml: String,
+    detected_harnesses: Vec<HarnessId>,
+    imported_instruction_rules: usize,
+    imported_files: usize,
+    imported_agents: usize,
+    imported_mcp_servers: usize,
+    skill_sets: ImportedSkillSets,
+    hands_off_paths: Vec<String>,
+    conflicts: Vec<ImportConflict>,
+}
+
+fn finalize_import_bundle(input: FinalizeImportInput) -> Result<ImportBundle, ImportError> {
+    let imported_upstream_skills: usize = input
+        .skill_sets
+        .upstream
+        .iter()
+        .map(|s| s.include.len())
+        .sum();
+    let imported_renames: usize = input
+        .skill_sets
         .upstream
         .iter()
         .map(|s| s.rename.len())
-        .chain(skill_sets.git_symlinks.iter().map(|s| s.rename.len()))
-        .chain(skill_sets.local_private.iter().map(|s| s.rename.len()))
+        .chain(input.skill_sets.git_symlinks.iter().map(|s| s.rename.len()))
+        .chain(
+            input
+                .skill_sets
+                .local_private
+                .iter()
+                .map(|s| s.rename.len()),
+        )
         .sum();
-    let imported_git_symlink_skills: usize = skill_sets
+    let imported_git_symlink_skills: usize = input
+        .skill_sets
         .git_symlinks
         .iter()
         .map(|s| s.include.len().max(1))
         .sum();
-    let imported_local_skills: usize = skill_sets
+    let imported_local_skills: usize = input
+        .skill_sets
         .local_private
         .iter()
         .map(|s| s.include.len().max(1))
         .sum();
 
-    let lock_json = if skill_sets.locked_skills.is_empty() {
+    let lock_json = if input.skill_sets.locked_skills.is_empty() {
         None
     } else {
         let lock = InstepLock {
             schema: LOCK_SCHEMA_V1.to_owned(),
-            skills: skill_sets.locked_skills,
+            skills: input.skill_sets.locked_skills,
         };
         Some(serialize_lock(&lock).map_err(|err| ImportError::Validation(err.to_string()))?)
     };
 
     Ok(ImportBundle {
-        profile_toml,
-        local_toml,
+        profile_toml: input.profile_toml,
+        local_toml: input.local_toml,
         lock_json,
         summary: ImportSummary {
-            detected_harnesses,
-            imported_instruction_rules: profile_instructions.len() + local_instructions.len(),
-            imported_upstream_sources: skill_sets.upstream.len(),
+            detected_harnesses: input.detected_harnesses,
+            imported_instruction_rules: input.imported_instruction_rules,
+            imported_files: input.imported_files,
+            imported_agents: input.imported_agents,
+            imported_mcp_servers: input.imported_mcp_servers,
+            imported_upstream_sources: input.skill_sets.upstream.len(),
             imported_upstream_skills,
             imported_renames,
-            imported_git_symlink_sources: skill_sets.git_symlinks.len(),
+            imported_git_symlink_sources: input.skill_sets.git_symlinks.len(),
             imported_git_symlink_skills,
             imported_local_skills,
-            hands_off_paths,
-            conflicts,
+            hands_off_paths: input.hands_off_paths,
+            conflicts: input.conflicts,
         },
     })
 }
@@ -1116,6 +1212,267 @@ fn assign_upstream_ids(
     out
 }
 
+fn is_git_tracked_file(file_path: &Path) -> bool {
+    let Ok(canon_file) = fs::canonicalize(file_path) else {
+        return false;
+    };
+    let Some(git_root) = find_git_root(&canon_file) else {
+        return false;
+    };
+    let Ok(rel) = canon_file.strip_prefix(&git_root) else {
+        return false;
+    };
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(rel)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn collect_supporting_files(
+    home: &Path,
+    local_dirs: &LocalDirMatcher,
+    conflicts: &mut Vec<ImportConflict>,
+) -> (Vec<ImportedFileRule>, Vec<ImportedFileRule>) {
+    let agents_dir = home.join(".agents");
+    if !matches!(
+        check_path_safety(&agents_dir, home),
+        PathSafety::Clean { .. }
+    ) {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(entries) = fs::read_dir(&agents_dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut profile_files = Vec::new();
+    let mut local_files = Vec::new();
+    let mut used_ids = BTreeSet::new();
+
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.')
+            || name.eq_ignore_ascii_case("AGENTS.md")
+            || !Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        if check_manifest_mixed_state(&path, home).is_err() {
+            continue;
+        }
+        let PathSafety::Clean { is_symlink: true } = check_path_safety(&path, home) else {
+            continue;
+        };
+        let Ok(raw_target) = fs::read_link(&path) else {
+            continue;
+        };
+        let resolved = resolve_lexical_link_target(&path, raw_target);
+        if !fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let norm_src = normalize_link_path(&resolved, home);
+        let norm_dst = normalize_home_path(&path, home);
+        if contains_unsafe_manifest_chars(&norm_src, true)
+            || contains_unsafe_manifest_chars(&norm_dst, true)
+        {
+            conflicts.push(ImportConflict {
+                kind: ImportConflictKind::UnsafeSkillPath,
+                path: norm_dst,
+                harness: None,
+                detail: "supporting doc symlink contains control characters or '${' syntax"
+                    .to_owned(),
+                next_action: "rename the file before importing".to_owned(),
+            });
+            continue;
+        }
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("doc");
+        let id = allocate_unique_id(&slugify_source_id(Some(stem), stem), &mut used_ids);
+        if local_dirs.contains(&resolved, &norm_src) {
+            local_files.push(ImportedFileRule {
+                id,
+                source: norm_src,
+                target: norm_dst,
+                local_only: true,
+            });
+        } else if is_git_tracked_file(&resolved) {
+            profile_files.push(ImportedFileRule {
+                id,
+                source: norm_src,
+                target: norm_dst,
+                local_only: false,
+            });
+        }
+    }
+    (profile_files, local_files)
+}
+
+struct AgentImportAcc<'a> {
+    used_agent_ids: BTreeMap<String, String>,
+    profile_agents: Vec<ImportedAgentRule>,
+    local_agents: Vec<ImportedAgentRule>,
+    profile_files: &'a mut Vec<ImportedFileRule>,
+    local_files: &'a mut Vec<ImportedFileRule>,
+    used_file_ids: BTreeSet<String>,
+}
+
+impl AgentImportAcc<'_> {
+    fn record_agent_link(
+        &mut self,
+        harness: HarnessId,
+        agent_id: String,
+        norm_src: String,
+        norm_dst: String,
+        is_local: bool,
+    ) {
+        if let Some(prev_src) = self.used_agent_ids.get(&agent_id) {
+            if prev_src == &norm_src {
+                let target_vec = if is_local {
+                    &mut self.local_agents
+                } else {
+                    &mut self.profile_agents
+                };
+                if let Some(existing) = target_vec.iter_mut().find(|a| a.id == agent_id)
+                    && !existing.harnesses.contains(&harness)
+                {
+                    existing.harnesses.push(harness);
+                    existing.harnesses.sort();
+                    return;
+                }
+            }
+            let fid = allocate_unique_id(
+                &slugify_source_id(
+                    Some(&format!("agent-{}-{agent_id}", harness.as_str())),
+                    &agent_id,
+                ),
+                &mut self.used_file_ids,
+            );
+            let rule = ImportedFileRule {
+                id: fid,
+                source: norm_src,
+                target: norm_dst,
+                local_only: is_local,
+            };
+            if is_local {
+                self.local_files.push(rule);
+            } else {
+                self.profile_files.push(rule);
+            }
+        } else {
+            self.used_agent_ids
+                .insert(agent_id.clone(), norm_src.clone());
+            let rule = ImportedAgentRule {
+                id: agent_id,
+                source: norm_src,
+                harnesses: vec![harness],
+                local_only: is_local,
+            };
+            if is_local {
+                self.local_agents.push(rule);
+            } else {
+                self.profile_agents.push(rule);
+            }
+        }
+    }
+}
+
+fn collect_agent_symlinks(
+    options: &DiscoverOptions,
+    detected: &[HarnessId],
+    local_dirs: &LocalDirMatcher,
+    profile_files: &mut Vec<ImportedFileRule>,
+    local_files: &mut Vec<ImportedFileRule>,
+) -> (Vec<ImportedAgentRule>, Vec<ImportedAgentRule>) {
+    let home = &options.home_dir;
+    let roots = [
+        (HarnessId::Claude, home.join(".claude").join("agents"), "md"),
+        (HarnessId::Codex, codex_root(options).join("agents"), "toml"),
+        (
+            HarnessId::OpenCode,
+            home.join(".config").join("opencode").join("agents"),
+            "md",
+        ),
+    ];
+    let used_file_ids: BTreeSet<String> = profile_files
+        .iter()
+        .chain(local_files.iter())
+        .map(|f| f.id.clone())
+        .collect();
+    let mut acc = AgentImportAcc {
+        used_agent_ids: BTreeMap::new(),
+        profile_agents: Vec::new(),
+        local_agents: Vec::new(),
+        profile_files,
+        local_files,
+        used_file_ids,
+    };
+
+    for (harness, dir, expected_ext) in roots {
+        if !detected.contains(&harness)
+            || !matches!(check_path_safety(&dir, home), PathSafety::Clean { .. })
+        {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+
+        for path in paths {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.starts_with('.')
+                || !Path::new(file_name)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext))
+                || check_manifest_mixed_state(&path, home).is_err()
+            {
+                continue;
+            }
+            let PathSafety::Clean { is_symlink: true } = check_path_safety(&path, home) else {
+                continue;
+            };
+            let Ok(raw_target) = fs::read_link(&path) else {
+                continue;
+            };
+            let resolved = resolve_lexical_link_target(&path, raw_target);
+            if !fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let norm_src = normalize_link_path(&resolved, home);
+            let norm_dst = normalize_home_path(&path, home);
+            let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if contains_unsafe_manifest_chars(&norm_src, true)
+                || contains_unsafe_manifest_chars(&norm_dst, true)
+                || contains_unsafe_manifest_chars(stem, false)
+            {
+                continue;
+            }
+            let is_local = local_dirs.contains(&resolved, &norm_src);
+            if !is_local && !is_git_tracked_file(&resolved) {
+                continue;
+            }
+            acc.record_agent_link(harness, stem.to_owned(), norm_src, norm_dst, is_local);
+        }
+    }
+
+    (acc.profile_agents, acc.local_agents)
+}
+
 fn is_git_tracked_skill_dir(skill_dir: &Path) -> bool {
     let Ok(canon_dir) = fs::canonicalize(skill_dir) else {
         return false;
@@ -1400,27 +1757,6 @@ fn collect_harness_conflicts(snapshot: &HostSnapshot, conflicts: &mut Vec<Import
                         .to_owned(),
             });
         }
-        for mcp in &hs.mcp_servers {
-            let transport = match mcp.transport {
-                McpTransport::Stdio => "stdio",
-                McpTransport::Http => "http",
-                McpTransport::Unknown => "unknown",
-            };
-            conflicts.push(ImportConflict {
-                kind: ImportConflictKind::UnmanagedMcpServer,
-                path: format!("{}:mcp:{}", hs.harness.as_str(), mcp.name),
-                harness: Some(hs.harness),
-                detail: format!(
-                    "existing MCP server '{}' ({transport}) in {} was not imported automatically so credentials stay untouched",
-                    mcp.name,
-                    hs.harness.display_name()
-                ),
-                next_action: format!(
-                    "declare [mcp.{}] with env_refs/header_env_refs in profile.toml if you want Instep to manage it",
-                    mcp.name
-                ),
-            });
-        }
     }
 }
 
@@ -1502,38 +1838,131 @@ fn write_local_skill_blocks(out: &mut String, sources: &[ImportedLocalSkillSourc
     }
 }
 
-fn render_profile_toml(
-    hands_off: &[String],
-    instructions: &[ImportedInstruction],
-    upstream: &[ImportedGitSkillSource],
-    git_symlinks: &[ImportedLocalSkillSource],
+fn write_file_blocks(out: &mut String, files: &[ImportedFileRule]) {
+    for f in files {
+        out.push_str("\n[[files]]\n");
+        let _ = writeln!(out, "id = {}", toml_str(&f.id));
+        let _ = writeln!(out, "source = {}", toml_str(&f.source));
+        let _ = writeln!(out, "target = {}", toml_str(&f.target));
+        out.push_str("mode = \"symlink\"\n");
+        if f.local_only {
+            out.push_str("local_only = true\n");
+        }
+    }
+}
+
+fn write_agent_blocks(out: &mut String, agents: &[ImportedAgentRule]) {
+    for a in agents {
+        let _ = writeln!(out, "\n[agents.{}]", toml_key(&a.id));
+        let _ = writeln!(out, "source = {}", toml_str(&a.source));
+        if !a.harnesses.is_empty() {
+            let names: Vec<String> = a.harnesses.iter().map(|h| h.as_str().to_owned()).collect();
+            write_toml_string_list(out, "harnesses", &names);
+        }
+        if a.local_only {
+            out.push_str("local_only = true\n");
+        }
+    }
+}
+
+fn write_mcp_blocks(out: &mut String, servers: &[AdoptedMcpServer]) {
+    for srv in servers {
+        let key = toml_key(&srv.name);
+        let _ = writeln!(out, "\n[mcp.{key}]");
+        if !srv.harnesses.is_empty() {
+            let names: Vec<String> = srv
+                .harnesses
+                .iter()
+                .map(|h| h.as_str().to_owned())
+                .collect();
+            write_toml_string_list(out, "harnesses", &names);
+        }
+        if let Some(exp) = srv.exposure {
+            let label = match exp {
+                McpExposure::Direct => "direct",
+                McpExposure::Deferred => "deferred",
+                McpExposure::Codemode => "codemode",
+                McpExposure::Unknown => "unknown",
+            };
+            let _ = writeln!(out, "exposure = {}", toml_str(label));
+        }
+        if !srv.enabled {
+            out.push_str("enabled = false\n");
+        }
+        let _ = writeln!(out, "[mcp.{key}.transport]");
+        match &srv.transport {
+            McpSpecTransport::Http {
+                url,
+                header_env_refs,
+            } => {
+                out.push_str("kind = \"http\"\n");
+                let _ = writeln!(out, "url = {}", toml_str(url));
+                if !header_env_refs.is_empty() {
+                    let pairs: Vec<String> = header_env_refs
+                        .iter()
+                        .map(|(h, v)| format!("{} = {}", toml_key(h), toml_str(v)))
+                        .collect();
+                    let _ = writeln!(out, "header_env_refs = {{ {} }}", pairs.join(", "));
+                }
+            }
+            McpSpecTransport::Stdio {
+                command,
+                args,
+                env_refs,
+            } => {
+                out.push_str("kind = \"stdio\"\n");
+                let _ = writeln!(out, "command = {}", toml_str(command));
+                if !args.is_empty() {
+                    write_toml_string_list(out, "args", args);
+                }
+                if !env_refs.is_empty() {
+                    write_toml_string_list(out, "env_refs", env_refs);
+                }
+            }
+        }
+    }
+}
+
+struct ProfileImportSections<'a> {
+    hands_off: &'a [String],
+    instructions: &'a [ImportedInstruction],
+    files: &'a [ImportedFileRule],
+    agents: &'a [ImportedAgentRule],
+    mcp_servers: &'a [AdoptedMcpServer],
+    upstream: &'a [ImportedGitSkillSource],
+    git_symlinks: &'a [ImportedLocalSkillSource],
     grok_compat: (bool, bool),
-) -> String {
+}
+
+fn render_profile_toml(sec: &ProfileImportSections<'_>) -> String {
     let mut out = String::new();
     out.push_str("# Generated read-only by `instep init --import`.\n");
     out.push_str("# Review queued conflicts and run `instep plan` before `instep apply`.\n");
     let _ = writeln!(out, "schema = {}", toml_str(MANIFEST_SCHEMA_V1));
 
-    if !hands_off.is_empty() {
+    if !sec.hands_off.is_empty() {
         out.push('\n');
-        write_toml_string_list(&mut out, "hands_off", hands_off);
+        write_toml_string_list(&mut out, "hands_off", sec.hands_off);
     }
 
-    write_instruction_blocks(&mut out, instructions, false);
+    write_instruction_blocks(&mut out, sec.instructions, false);
+    write_file_blocks(&mut out, sec.files);
+    write_agent_blocks(&mut out, sec.agents);
+    write_mcp_blocks(&mut out, sec.mcp_servers);
 
-    if grok_compat.0 || grok_compat.1 {
+    if sec.grok_compat.0 || sec.grok_compat.1 {
         out.push_str("\n[compat.grok]\n");
-        if grok_compat.0 {
+        if sec.grok_compat.0 {
             out.push_str("claude_rules = false\n");
         }
-        if grok_compat.1 {
+        if sec.grok_compat.1 {
             out.push_str("cursor_rules = false\n");
         }
     }
 
-    write_local_skill_blocks(&mut out, git_symlinks);
+    write_local_skill_blocks(&mut out, sec.git_symlinks);
 
-    for src in upstream {
+    for src in sec.upstream {
         out.push_str("\n[[skills]]\n");
         let _ = writeln!(out, "id = {}", toml_str(&src.id));
         let _ = writeln!(
@@ -1560,6 +1989,8 @@ fn render_profile_toml(
 
 fn render_local_toml(
     local_instructions: &[ImportedInstruction],
+    local_files: &[ImportedFileRule],
+    local_agents: &[ImportedAgentRule],
     local_skills: &[ImportedLocalSkillSource],
 ) -> String {
     let mut out = String::new();
@@ -1571,6 +2002,8 @@ fn render_local_toml(
     out.push_str("local_only = true\n");
 
     write_instruction_blocks(&mut out, local_instructions, true);
+    write_file_blocks(&mut out, local_files);
+    write_agent_blocks(&mut out, local_agents);
     write_local_skill_blocks(&mut out, local_skills);
     out
 }

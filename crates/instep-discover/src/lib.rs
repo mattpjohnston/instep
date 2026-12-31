@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod import;
+pub mod mcp_adopt;
 pub mod skills;
 mod t3_json;
 
@@ -25,6 +26,7 @@ pub use import::{
     ImportBundle, ImportConflict, ImportConflictKind, ImportError, ImportSummary,
     import_host_setup, import_host_setup_with_config_dir,
 };
+pub use mcp_adopt::{AdoptedMcpServer, McpAdoptConflict, McpAdoptReport, discover_adoptable_mcp};
 pub use skills::{SkillResolveError, resolve_local_skill_spec, resolve_local_skills};
 
 /// Errors returned by read-only discovery.
@@ -842,21 +844,21 @@ fn mentions_unpinned_runner(content: &str) -> bool {
     })
 }
 
-fn codex_root(options: &DiscoverOptions) -> PathBuf {
+pub(crate) fn codex_root(options: &DiscoverOptions) -> PathBuf {
     options
         .codex_home
         .clone()
         .unwrap_or_else(|| options.home_dir.join(".codex"))
 }
 
-fn pi_root(options: &DiscoverOptions) -> PathBuf {
+pub(crate) fn pi_root(options: &DiscoverOptions) -> PathBuf {
     options
         .pi_agent_dir
         .clone()
         .unwrap_or_else(|| options.home_dir.join(".pi").join("agent"))
 }
 
-fn copilot_root(options: &DiscoverOptions) -> PathBuf {
+pub(crate) fn copilot_root(options: &DiscoverOptions) -> PathBuf {
     options
         .copilot_home
         .clone()

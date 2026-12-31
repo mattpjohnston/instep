@@ -2447,3 +2447,112 @@ fn write_managed_file_create_update_conflict_rollback_and_prune_preserve_user_ed
     assert_eq!(fs::read_to_string(&agent_dst)?, "# User edited scout\n");
     Ok(())
 }
+
+#[test]
+fn manifest_edit_preserves_comments_rejects_secrets_and_round_trips() -> TestResult {
+    use instep_core::{ProjectionMode, SkillOrigin, parse_manifest_toml};
+    use instep_edit::{
+        FileManifestEdit, McpManifestEdit, RemovableResourceKind, SkillManifestEdit,
+        manifest_remove_resource, manifest_update_skill_ref, manifest_upsert_file,
+        manifest_upsert_mcp, manifest_upsert_skill,
+    };
+
+    let base = "# Keep my top comment\nschema = \"instep.manifest/v1\"\n\n# Keep agent comment\n[agents.scout]\nsource = \"${HOME}/dot/scout.md\"\nharnesses = [\"claude\"]\n";
+    let sha1 = "a".repeat(40);
+    let sha2 = "b".repeat(40);
+
+    let after_skill = manifest_upsert_skill(
+        Some(base),
+        &SkillManifestEdit {
+            id: "upstream".to_owned(),
+            source: SkillOrigin::Git {
+                url: "https://github.com/example/skills.git".to_owned(),
+                git_ref: sha1,
+                subpath: Some("skills".to_owned()),
+            },
+            include: vec!["rust-craft".to_owned()],
+            exclude: Vec::new(),
+            rename: BTreeMap::from([("rust-craft".to_owned(), "my-rust".to_owned())]),
+            harnesses: Vec::new(),
+            target: None,
+            local_only: false,
+        },
+        false,
+    )?;
+    assert!(after_skill.contains("# Keep my top comment"));
+    assert!(after_skill.contains("# Keep agent comment"));
+    parse_manifest_toml(&after_skill, "profile.toml")?;
+
+    let after_ref =
+        manifest_update_skill_ref(&after_skill, "upstream", &sha2)?.ok_or("expected ref update")?;
+    assert!(after_ref.contains(&sha2));
+    assert!(after_ref.contains("# Keep my top comment"));
+    assert!(manifest_update_skill_ref(&after_ref, "upstream", &sha2)?.is_none());
+
+    // Inline secret URL must be rejected before modifying TOML.
+    assert!(
+        manifest_upsert_mcp(
+            Some(&after_ref),
+            &McpManifestEdit {
+                name: "bad".to_owned(),
+                transport: McpSpecTransport::Http {
+                    url: "https://user:secret@bad.example/mcp".to_owned(),
+                    header_env_refs: BTreeMap::new(),
+                },
+                harnesses: Vec::new(),
+                exposure: None,
+                enabled: true,
+                local_only: false,
+            },
+            false,
+        )
+        .is_err()
+    );
+
+    let after_mcp = manifest_upsert_mcp(
+        Some(&after_ref),
+        &McpManifestEdit {
+            name: "stripe".to_owned(),
+            transport: McpSpecTransport::Http {
+                url: "https://mcp.stripe.com".to_owned(),
+                header_env_refs: BTreeMap::new(),
+            },
+            harnesses: vec![HarnessId::Claude, HarnessId::Codex],
+            exposure: None,
+            enabled: true,
+            local_only: false,
+        },
+        false,
+    )?;
+    let after_file = manifest_upsert_file(
+        Some(&after_mcp),
+        &FileManifestEdit {
+            id: "routing".to_owned(),
+            source: "${HOME}/dot/routing.md".to_owned(),
+            target: "${HOME}/.agents/routing.md".to_owned(),
+            mode: ProjectionMode::Symlink,
+            os_filter: vec!["macos".to_owned()],
+            local_only: false,
+        },
+        false,
+    )?;
+    parse_manifest_toml(&after_file, "profile.toml")?;
+
+    let rm_skill = manifest_remove_resource(&after_file, RemovableResourceKind::Skill, "upstream")?
+        .ok_or("expected skill removal")?;
+    let rm_mcp = manifest_remove_resource(&rm_skill, RemovableResourceKind::Mcp, "stripe")?
+        .ok_or("expected mcp removal")?;
+    let rm_file = manifest_remove_resource(&rm_mcp, RemovableResourceKind::File, "routing")?
+        .ok_or("expected file removal")?;
+    let rm_agent = manifest_remove_resource(&rm_file, RemovableResourceKind::Agent, "scout")?
+        .ok_or("expected agent removal")?;
+    assert!(rm_agent.contains("# Keep my top comment"));
+    let parsed = parse_manifest_toml(&rm_agent, "profile.toml")?;
+    assert!(
+        parsed.skills.is_empty()
+            && parsed.mcp.is_empty()
+            && parsed.files.is_empty()
+            && parsed.agents.is_empty()
+    );
+    Ok(())
+}

@@ -15,11 +15,12 @@ pub use diff::{
 };
 pub use fetch::{
     CODEX_OVERLAY_OPENAI_YAML, DEFAULT_GIT_TIMEOUT, DiscoveredGitSkill, FetchPolicy,
-    MaterializedStoreEntry, ParsedGitSource, ResolvedLockedSkill, StoreFetchOptions,
-    codex_overlay_dir_for_digest, digest_hex_from_tree_digest, dir_has_codex_manual_policy,
-    discover_skills_in_commit, ensure_bare_mirror_commit, materialize_skill_from_commit,
-    normalize_repo_url_key, parse_git_source, resolve_locked_skill, resolve_remote_ref,
-    same_repo_url, store_dir_for_digest, validate_relative_subpath,
+    MaterializedStoreEntry, ParsedGitSource, ResolvedLockedSkill, ResolvedRemoteRef,
+    StoreFetchOptions, codex_overlay_dir_for_digest, digest_hex_from_tree_digest,
+    dir_has_codex_manual_policy, discover_skills_in_commit, ensure_bare_mirror_commit,
+    materialize_skill_from_commit, normalize_repo_url_key, parse_git_source, resolve_locked_skill,
+    resolve_remote_ref, resolve_remote_ref_detailed, same_repo_url, store_dir_for_digest,
+    validate_relative_subpath,
 };
 pub use lock::{
     InstepLock, LOCK_SCHEMA_V1, LockedSkill, parse_lock, serialize_lock, validate_commit_sha,

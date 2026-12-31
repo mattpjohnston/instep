@@ -6,13 +6,18 @@
 //! - `Ok(None)` means the document is already converged (strict zero-write no-op).
 //! - `Ok(Some(rendered))` returns the updated file text preserving unrelated keys and comments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
-use instep_core::{JsoncMcpLayout, McpExposure, McpSpecTransport};
+pub use instep_core::is_valid_env_var_name;
+use instep_core::{
+    JsoncMcpLayout, McpExposure, McpSpecTransport, extract_dollar_env_ref,
+    extract_opencode_env_ref, normalize_env_ref_name, stdio_args_contain_secret_like_value,
+    url_has_embedded_credentials,
+};
 use instep_discover::normalize_home_path;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
@@ -104,203 +109,6 @@ fn ensure_trailing_newline(mut text: String) -> String {
         text.push('\n');
     }
     text
-}
-
-/// Returns `true` if `name` is a strict POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-#[must_use]
-pub fn is_valid_env_var_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn url_has_embedded_credentials(url: &str) -> bool {
-    if url.trim().is_empty()
-        || url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '?' | '#'))
-    {
-        return true;
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return true;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return true;
-    }
-    rest.is_empty()
-}
-
-fn is_env_ref_token(raw: &str) -> bool {
-    extract_dollar_env_ref(raw).is_some() || extract_opencode_env_ref(raw).is_some()
-}
-
-fn is_header_flag(arg: &str) -> bool {
-    arg == "-H"
-        || arg.eq_ignore_ascii_case("--header")
-        || arg.eq_ignore_ascii_case("--headers")
-        || arg.eq_ignore_ascii_case("-header")
-}
-
-const SECRET_FLAG_SUFFIXES: &[&str] = &[
-    "token",
-    "api-key",
-    "api_key",
-    "apikey",
-    "secret",
-    "password",
-    "passwd",
-    "auth",
-    "authorization",
-    "bearer",
-    "cookie",
-    "cookies",
-    "session",
-    "jwt",
-    "private-key",
-    "private_key",
-    "credential",
-    "credentials",
-];
-
-const SECRET_PREFIXES: &[&str] = &[
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "AIza",
-    "AKIA",
-    "ASIA",
-    "glpat-",
-];
-
-fn looks_like_secret_flag_name(flag: &str) -> bool {
-    let trimmed = flag.trim_start_matches('-').to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return false;
-    }
-    SECRET_FLAG_SUFFIXES.iter().any(|suffix| {
-        trimmed == *suffix
-            || trimmed.ends_with(&format!("-{suffix}"))
-            || trimmed.ends_with(&format!("_{suffix}"))
-    })
-}
-
-fn contains_literal_auth_scheme(arg: &str) -> bool {
-    let lower = arg.to_ascii_lowercase();
-    for scheme in ["bearer ", "basic ", "token "] {
-        if let Some(pos) = lower.find(scheme) {
-            let after = arg.get(pos + scheme.len()..).map_or("", str::trim);
-            let token = after.split_whitespace().next().unwrap_or("");
-            if !token.is_empty() && !is_env_ref_token(token) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn header_value_is_secret_or_unreferenced(header_arg: &str) -> bool {
-    let trimmed = header_arg.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if contains_literal_auth_scheme(trimmed) {
-        return true;
-    }
-    if let Some((_, rhs)) = trimmed.split_once(':') {
-        let val = rhs.trim();
-        !val.is_empty() && !is_env_ref_token(val)
-    } else {
-        !is_env_ref_token(trimmed)
-    }
-}
-
-fn looks_like_inline_secret_value(arg: &str) -> bool {
-    if arg.contains("://") && url_has_embedded_credentials(arg) {
-        return true;
-    }
-    if let Some(attached_header) = arg.strip_prefix("-H")
-        && !attached_header.is_empty()
-        && header_value_is_secret_or_unreferenced(attached_header)
-    {
-        return true;
-    }
-    if SECRET_PREFIXES.iter().any(|prefix| arg.starts_with(prefix)) {
-        return true;
-    }
-    if contains_literal_auth_scheme(arg) {
-        return true;
-    }
-    if let Some((lhs, rhs)) = arg.split_once('=') {
-        if is_header_flag(lhs) && header_value_is_secret_or_unreferenced(rhs) {
-            return true;
-        }
-        if looks_like_secret_flag_name(lhs) && !rhs.is_empty() && !is_env_ref_token(rhs) {
-            return true;
-        }
-    }
-    if let Some((lhs, rhs)) = arg.split_once(':')
-        && !lhs.contains('/')
-        && looks_like_secret_flag_name(lhs.trim())
-        && !rhs.trim().is_empty()
-        && !is_env_ref_token(rhs.trim())
-    {
-        return true;
-    }
-    false
-}
-
-fn stdio_args_contain_secret_like_value(args: &[String]) -> bool {
-    for (idx, arg) in args.iter().enumerate() {
-        if looks_like_inline_secret_value(arg) {
-            return true;
-        }
-        if is_header_flag(arg)
-            && let Some(next) = args.get(idx + 1)
-            && header_value_is_secret_or_unreferenced(next)
-        {
-            return true;
-        }
-        if arg.starts_with('-')
-            && !arg.contains('=')
-            && looks_like_secret_flag_name(arg)
-            && let Some(next) = args.get(idx + 1)
-            && !next.is_empty()
-            && !is_env_ref_token(next)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn extract_dollar_env_ref(raw: &str) -> Option<&str> {
-    let inner = raw.strip_prefix("${")?.strip_suffix('}')?;
-    is_valid_env_var_name(inner).then_some(inner)
-}
-
-fn extract_opencode_env_ref(raw: &str) -> Option<&str> {
-    let inner = raw.strip_prefix("{env:")?.strip_suffix('}')?;
-    is_valid_env_var_name(inner).then_some(inner)
-}
-
-fn normalize_env_ref_name(raw: &str) -> Option<&str> {
-    if is_valid_env_var_name(raw) {
-        Some(raw)
-    } else if let Some(inner) = extract_dollar_env_ref(raw) {
-        Some(inner)
-    } else {
-        extract_opencode_env_ref(raw)
-    }
 }
 
 /// Verify that an [`McpSpecTransport`] carries only env-var identifiers (never literal tokens)
@@ -408,13 +216,18 @@ fn toml_server_converged(sub: &Table, spec: &McpSpecTransport, enabled: bool) ->
             }
             let args_ok = if args.is_empty() {
                 sub.get("args").is_none()
+                    || toml_item_as_string_vec(sub.get("args")).is_some_and(|v| v.is_empty())
             } else {
                 toml_item_as_string_vec(sub.get("args")).as_ref() == Some(args)
             };
             let env_ok = if env_refs.is_empty() {
                 sub.get("env_vars").is_none()
+                    || toml_item_as_string_vec(sub.get("env_vars")).is_some_and(|v| v.is_empty())
             } else {
-                toml_item_as_string_vec(sub.get("env_vars")).as_ref() == Some(env_refs)
+                toml_item_as_string_vec(sub.get("env_vars")).is_some_and(|existing| {
+                    existing.into_iter().collect::<BTreeSet<_>>()
+                        == env_refs.iter().cloned().collect::<BTreeSet<_>>()
+                })
             };
             args_ok && env_ok
         }
@@ -433,6 +246,8 @@ fn toml_server_converged(sub: &Table, spec: &McpSpecTransport, enabled: bool) ->
             }
             if header_env_refs.is_empty() {
                 sub.get("env_http_headers").is_none()
+                    || toml_item_as_string_map(sub.get("env_http_headers"))
+                        .is_some_and(|m| m.is_empty())
             } else {
                 toml_item_as_string_map(sub.get("env_http_headers")).as_ref()
                     == Some(header_env_refs)
@@ -1340,12 +1155,19 @@ fn parse_standard_managed_stdio(
     for k in obj.keys() {
         if !matches!(
             k.as_str(),
-            "command" | "args" | "env" | "exposure" | "enabled"
+            "type" | "command" | "args" | "env" | "exposure" | "enabled"
         ) {
             return ExistingMcpEntry::UnmanagedOrSecret {
                 reason: format!("unexpected JSON stdio MCP key '{k}'"),
             };
         }
+    }
+    if let Some(kind_val) = obj.get("type")
+        && kind_val.as_str() != Some("stdio")
+    {
+        return ExistingMcpEntry::UnmanagedOrSecret {
+            reason: "JSON stdio MCP 'type' is not 'stdio'".to_owned(),
+        };
     }
     let Some(command) = obj.get("command").and_then(Value::as_str) else {
         return ExistingMcpEntry::UnmanagedOrSecret {
@@ -1419,11 +1241,18 @@ fn parse_standard_managed_http(
 ) -> ExistingMcpEntry {
     let url_key = if use_server_url { "serverUrl" } else { "url" };
     for k in obj.keys() {
-        if k != url_key && !matches!(k.as_str(), "headers" | "exposure" | "enabled") {
+        if k != url_key && !matches!(k.as_str(), "type" | "headers" | "exposure" | "enabled") {
             return ExistingMcpEntry::UnmanagedOrSecret {
                 reason: format!("unexpected JSON HTTP MCP key '{k}'"),
             };
         }
+    }
+    if let Some(kind_val) = obj.get("type")
+        && kind_val.as_str() != Some("http")
+    {
+        return ExistingMcpEntry::UnmanagedOrSecret {
+            reason: "JSON HTTP MCP 'type' is not 'http'".to_owned(),
+        };
     }
     let Some(url) = obj.get(url_key).and_then(Value::as_str) else {
         return ExistingMcpEntry::UnmanagedOrSecret {
@@ -1746,6 +1575,54 @@ pub fn jsonc_restore_managed_mcp(
     jsonc_write_value(raw, server_name, &desired_val, layout)
 }
 
+fn normalize_json_mcp_map_for_convergence(
+    obj: &Map<String, Value>,
+    strip_default_type: Option<&str>,
+) -> Map<String, Value> {
+    let mut norm = Map::new();
+    for (k, v) in obj {
+        if let Some(expected_type) = strip_default_type
+            && k == "type"
+            && v.as_str() == Some(expected_type)
+        {
+            continue;
+        }
+        if k == "enabled" && v.as_bool() == Some(true) {
+            continue;
+        }
+        if k == "args" && v.as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        if matches!(k.as_str(), "env" | "environment" | "headers")
+            && v.as_object().is_some_and(Map::is_empty)
+        {
+            continue;
+        }
+        norm.insert(k.clone(), v.clone());
+    }
+    norm
+}
+
+fn json_mcp_value_equivalent(existing: &Value, desired: &Value) -> bool {
+    if existing == desired {
+        return true;
+    }
+    let (Some(ex_obj), Some(des_obj)) = (existing.as_object(), desired.as_object()) else {
+        return false;
+    };
+    let strip_default_type = if des_obj.contains_key("type") {
+        None
+    } else if des_obj.contains_key("command") {
+        Some("stdio")
+    } else if des_obj.contains_key("url") || des_obj.contains_key("serverUrl") {
+        Some("http")
+    } else {
+        None
+    };
+    normalize_json_mcp_map_for_convergence(ex_obj, strip_default_type)
+        == normalize_json_mcp_map_for_convergence(des_obj, None)
+}
+
 fn jsonc_write_value(
     raw: Option<&str>,
     server_name: &str,
@@ -1776,7 +1653,10 @@ fn jsonc_write_value(
     {
         let existing =
             jsonc_parser::parse_to_serde_value::<Value>(&val_node.to_string(), &opts).ok();
-        if existing.as_ref() == Some(desired_val) {
+        if existing
+            .as_ref()
+            .is_some_and(|ex| json_mcp_value_equivalent(ex, desired_val))
+        {
             return Ok(None);
         }
     }
@@ -2171,8 +2051,18 @@ pub fn json_key_slice_entry_converged(
         EnabledWriteMode::DefaultPolicy(enabled),
         use_server_url,
     );
-    let expected = parse_managed_standard_value(&desired);
-    matches!(expected, ExistingMcpEntry::Managed(_)) && *existing == expected
+    let ExistingMcpEntry::Managed(exp) = parse_managed_standard_value(&desired) else {
+        return false;
+    };
+    let ExistingMcpEntry::Managed(ex) = existing else {
+        return false;
+    };
+    ex.spec == exp.spec
+        && ex.exposure == exp.exposure
+        && ex.enabled == exp.enabled
+        && ex.use_server_url == exp.use_server_url
+        && ex.v2_servers_wrapper == exp.v2_servers_wrapper
+        && ex.jsonc_container == exp.jsonc_container
 }
 
 /// Strictly update ONLY `mcpServers.<server_name>` in a JSON object via a strict-JSON CST without
@@ -2276,7 +2166,10 @@ fn json_key_slice_write_value(
             && let Some(val_node) = prop.value()
         {
             let existing = serde_json::from_str::<Value>(&val_node.to_string()).ok();
-            if existing.as_ref() == Some(desired) {
+            if existing
+                .as_ref()
+                .is_some_and(|ex| json_mcp_value_equivalent(ex, desired))
+            {
                 return Ok(None);
             }
         }

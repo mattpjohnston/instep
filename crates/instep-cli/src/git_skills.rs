@@ -214,7 +214,7 @@ fn skill_path_matches_upstream_name(
     skill_path_leaf(skill_path) == Some(upstream_name)
 }
 
-fn merge_git_subpaths(
+pub(crate) fn merge_git_subpaths(
     spec_id: &str,
     manifest_subpath: Option<&str>,
     url_subpath: Option<&str>,
@@ -341,7 +341,7 @@ fn resolve_git_skill_spec(
 /// `agent-tree-v1` digest and script inventory match `locked` bit-for-bit (such as an upstream
 /// skill imported in place by `instep init --import`), treat it as verified in place without
 /// network fetches or clobbering the user directory.
-fn try_verified_in_place_dir(
+pub(crate) fn try_verified_in_place_dir(
     spec: &ResolvedSkillSource,
     output_name: &str,
     locked: &LockedSkill,
@@ -389,7 +389,7 @@ fn try_verified_in_place_dir(
     })
 }
 
-fn select_locked_entries<'a>(
+pub(crate) fn select_locked_entries<'a>(
     spec: &ResolvedSkillSource,
     repo_url: &str,
     commit: &str,

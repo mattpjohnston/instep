@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod git_skills;
+mod mutate;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -39,6 +40,10 @@ use instep_store::{
 };
 
 use crate::git_skills::{SkillMaterializeContext, resolve_all_skills, resolve_cache_dir};
+use crate::mutate::{
+    AddArgs, AdoptArgs, RemoveArgs, UpdateManifestArgs, run_add, run_adopt, run_remove,
+    run_update_manifest,
+};
 
 /// Inspect and align coding-agent setups across harnesses and machines.
 #[derive(Debug, Parser)]
@@ -70,6 +75,12 @@ enum Command {
     Scan,
     /// Import existing host setup read-only into starter `profile.toml` and `local.toml` files.
     Init(InitArgs),
+    /// Adopt secret-free MCP servers from installed harnesses into your manifest.
+    Adopt(AdoptArgs),
+    /// Add or update a skill source, MCP server, or managed file in your manifest and sync.
+    Add(AddArgs),
+    /// Remove a skill source, MCP server, managed file, or agent from your manifest and sync.
+    Remove(RemoveArgs),
     /// Explain how one skill or instruction resolves across detected harnesses.
     Why {
         /// Skill name or instruction path fragment to inspect.
@@ -88,7 +99,7 @@ enum Command {
     Rollback(RollbackArgs),
     /// Pin or verify a staged skill tree in a deterministic `instep.lock/v1` lockfile.
     Lock(LockArgs),
-    /// Review security risk diffs (`SEC-001..SEC-010`) between two staged skill revisions.
+    /// Update pinned git skills with automatic `SEC-001..SEC-010` review, or diff two staged directories with `--review`.
     Update(UpdateArgs),
     /// Show Turn-0 startup weight breakdown by harness.
     Budget,
@@ -130,7 +141,7 @@ struct InitArgs {
 }
 
 #[derive(Debug, Args)]
-struct ManifestArgs {
+pub(crate) struct ManifestArgs {
     /// Path to the base profile manifest (default: `${HOME}/.config/instep/profile.toml` if present).
     #[arg(long)]
     profile: Option<PathBuf>,
@@ -163,7 +174,7 @@ struct ExplainArgs {
 }
 
 #[derive(Debug, Args)]
-struct StoreArgs {
+pub(crate) struct StoreArgs {
     /// Path to the global `instep.lock` file (default: sibling of `--profile` or `${XDG_CONFIG_HOME}/instep/instep.lock`).
     #[arg(long)]
     lock: Option<PathBuf>,
@@ -241,29 +252,31 @@ struct LockArgs {
 
 #[derive(Debug, Args)]
 struct UpdateArgs {
-    /// Run static security review (`SEC-001..SEC-010`) across two staged skill trees.
+    /// Run static security review (`SEC-001..SEC-010`) across two staged skill directories instead of updating manifest git skills.
     #[arg(long)]
     review: bool,
-    /// Baseline (currently active) staged skill directory.
-    old_dir: PathBuf,
-    /// Candidate (updated) staged skill directory.
-    new_dir: PathBuf,
-    /// Optional git ref name to evaluate for `SEC-008` tag repointing.
+    /// Baseline (currently active) staged skill directory (required with `--review`).
+    old_dir: Option<PathBuf>,
+    /// Candidate (updated) staged skill directory (required with `--review`).
+    new_dir: Option<PathBuf>,
+    /// Optional git ref name to evaluate for `SEC-008` tag repointing (`--review` mode).
     #[arg(long)]
     git_ref: Option<String>,
-    /// Previous commit SHA resolved by `--git-ref`.
+    /// Previous commit SHA resolved by `--git-ref` (`--review` mode).
     #[arg(long)]
     old_commit: Option<String>,
-    /// Candidate commit SHA resolved by `--git-ref`.
+    /// Candidate commit SHA resolved by `--git-ref` (`--review` mode).
     #[arg(long)]
     new_commit: Option<String>,
     /// Explicitly approve reported `MEDIUM+` security findings after review.
     #[arg(long)]
     approve: bool,
+    #[command(flatten)]
+    manifest_update: UpdateManifestArgs,
 }
 
 #[derive(Debug)]
-struct MissingInputError(String);
+pub(crate) struct MissingInputError(pub(crate) String);
 
 impl fmt::Display for MissingInputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -394,6 +407,9 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             }
         }
         Command::Init(args) => run_init(cli, args, &mut stdout),
+        Command::Adopt(args) => run_adopt(cli, args, &mut stdout),
+        Command::Add(args) => run_add(cli, args, &mut stdout),
+        Command::Remove(args) => run_remove(cli, args, &mut stdout),
         Command::Why { resource, harness } => {
             let snapshot = discover_host(&build_options(cli)?)?;
             let report = explain(&snapshot, resource, *harness);
@@ -448,7 +464,11 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     }
 }
 
-fn resolve_config_dir(cli: &Cli, explicit: Option<&PathBuf>, home_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_config_dir(
+    cli: &Cli,
+    explicit: Option<&PathBuf>,
+    home_dir: &Path,
+) -> Result<PathBuf> {
     if let Some(dir) = explicit {
         return absolutize_path(dir);
     }
@@ -578,8 +598,11 @@ fn render_init_summary(
     writeln!(out)?;
     writeln!(
         out,
-        "IMPORTED: {} instruction rule(s) · {} upstream source(s) ({} skill(s), {} rename(s)) · {} git-symlink source(s) ({} skill(s)) · {} local L3 skill(s) · {} hands_off path(s)",
+        "IMPORTED: {} instruction rule(s) · {} file(s) · {} agent(s) · {} MCP server(s) · {} upstream source(s) ({} skill(s), {} rename(s)) · {} git-symlink source(s) ({} skill(s)) · {} local L3 skill(s) · {} hands_off path(s)",
         summary.imported_instruction_rules,
+        summary.imported_files,
+        summary.imported_agents,
+        summary.imported_mcp_servers,
         summary.imported_upstream_sources,
         summary.imported_upstream_skills,
         summary.imported_renames,
@@ -636,7 +659,11 @@ fn run_explain(cli: &Cli, args: &ExplainArgs, stdout: &mut impl Write) -> Result
     }
 }
 
-fn resolve_state_dir(cli: &Cli, explicit: Option<&PathBuf>, home_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_state_dir(
+    cli: &Cli,
+    explicit: Option<&PathBuf>,
+    home_dir: &Path,
+) -> Result<PathBuf> {
     if let Some(dir) = explicit {
         return absolutize_path(dir);
     }
@@ -653,7 +680,7 @@ fn resolve_state_dir(cli: &Cli, explicit: Option<&PathBuf>, home_dir: &Path) -> 
     Ok(home_dir.join(".local").join("state").join("instep"))
 }
 
-fn resolve_global_lock_path(
+pub(crate) fn resolve_global_lock_path(
     cli: &Cli,
     manifest: &ManifestArgs,
     store: &StoreArgs,
@@ -673,7 +700,7 @@ fn resolve_global_lock_path(
     Ok(resolve_config_dir(cli, None, home_dir)?.join("instep.lock"))
 }
 
-fn build_filtered_plan(
+pub(crate) fn build_filtered_plan(
     cli: &Cli,
     options: &DiscoverOptions,
     manifest: &ManifestArgs,
@@ -888,14 +915,43 @@ fn ensure_out_outside_skill_dir(out_path: &Path, skill_dir: &Path) -> Result<()>
     Ok(())
 }
 
-fn write_file_atomically(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent()
+/// Resolve a write target so symlinked manifests or lockfiles (e.g. `~/.config/instep/profile.toml`
+/// symlinked into a dotfiles repo) atomically update their target without replacing the symlink.
+pub(crate) fn resolve_write_target_preserving_symlink(path: &Path) -> Result<PathBuf> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(path.to_path_buf());
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let raw_target = fs::read_link(path)
+        .with_context(|| format!("failed to read symlink {}", path.display()))?;
+    let joined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        let base = path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .or_else(|| path.parent().map(Path::to_path_buf));
+        base.map_or(raw_target.clone(), |p| p.join(&raw_target))
+    };
+    Ok(canonicalize_deepest_existing(&PathBuf::from(
+        instep_core::normalize_plan_path(&joined.to_string_lossy()),
+    )))
+}
+
+pub(crate) fn write_file_atomically(path: &Path, content: &str) -> Result<()> {
+    let write_path = resolve_write_target_preserving_symlink(path)?;
+    if let Some(parent) = write_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
-    let parent = path
+    let parent = write_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
@@ -903,25 +959,31 @@ fn write_file_atomically(path: &Path, content: &str) -> Result<()> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let file_name = path
+    let file_name = write_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("instep.lock");
     let tmp_path = parent.join(format!(".{file_name}.tmp-{pid}-{nanos}"));
+    let existing_perms = fs::metadata(&write_path).ok().map(|m| m.permissions());
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)
             .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        if let Some(perms) = existing_perms {
+            fs::set_permissions(&tmp_path, perms).with_context(|| {
+                format!("failed to preserve permissions on {}", tmp_path.display())
+            })?;
+        }
         f.write_all(content.as_bytes())
             .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
         f.sync_all()
             .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = fs::rename(&tmp_path, &write_path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("failed to replace {}", path.display()));
+        return Err(err).with_context(|| format!("failed to replace {}", write_path.display()));
     }
     Ok(())
 }
@@ -1019,8 +1081,15 @@ fn run_lock(cli: &Cli, args: &LockArgs, stdout: &mut impl Write) -> Result<ExitC
 
 fn run_update(cli: &Cli, args: &UpdateArgs, stdout: &mut impl Write) -> Result<ExitCode> {
     if !args.review {
-        bail!("pass --review <old-dir> <new-dir> to run static security review");
+        if args.old_dir.is_some() || args.new_dir.is_some() {
+            bail!("positional <old-dir> <new-dir> require --review");
+        }
+        return run_update_manifest(cli, &args.manifest_update, args.approve, stdout);
     }
+
+    let (Some(old_dir), Some(new_dir)) = (&args.old_dir, &args.new_dir) else {
+        bail!("--review requires <old-dir> and <new-dir>");
+    };
 
     let git_ref_change = match (&args.git_ref, &args.old_commit, &args.new_commit) {
         (None, None, None) => None,
@@ -1032,7 +1101,7 @@ fn run_update(cli: &Cli, args: &UpdateArgs, stdout: &mut impl Write) -> Result<E
         _ => bail!("--git-ref, --old-commit, and --new-commit must be provided together"),
     };
 
-    let report = diff_skill_trees(&args.old_dir, &args.new_dir, git_ref_change.as_ref())?;
+    let report = diff_skill_trees(old_dir, new_dir, git_ref_change.as_ref())?;
     let needs_approval = report.requires_approval();
     let approved = !needs_approval || args.approve;
 
@@ -1057,7 +1126,7 @@ fn run_update(cli: &Cli, args: &UpdateArgs, stdout: &mut impl Write) -> Result<E
     }
 }
 
-fn sanitize_terminal_text(raw: &str) -> String {
+pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         let hidden = matches!(
@@ -1075,7 +1144,7 @@ fn sanitize_terminal_text(raw: &str) -> String {
     out
 }
 
-fn render_update_review(
+pub(crate) fn render_update_review(
     report: &SecurityDiffReport,
     approved: bool,
     out: &mut impl Write,
@@ -1159,7 +1228,7 @@ fn load_manifest_slot(
     }))
 }
 
-fn load_manifest_inputs(
+pub(crate) fn load_manifest_inputs(
     cli: &Cli,
     options: &DiscoverOptions,
     args: &ManifestArgs,
@@ -1206,7 +1275,7 @@ fn load_manifest_inputs(
     Ok(inputs)
 }
 
-fn build_host_facts(
+pub(crate) fn build_host_facts(
     options: &DiscoverOptions,
     args: &ManifestArgs,
     harnesses_installed: BTreeSet<HarnessId>,
@@ -1296,7 +1365,7 @@ fn infer_repo_root_from_manifest(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn build_interpolation_vars(
+pub(crate) fn build_interpolation_vars(
     cli: &Cli,
     options: &DiscoverOptions,
     args: &ManifestArgs,
@@ -1532,7 +1601,7 @@ fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
     }
 }
 
-fn render_apply_report(report: &ApplyReport, out: &mut impl Write) -> io::Result<()> {
+pub(crate) fn render_apply_report(report: &ApplyReport, out: &mut impl Write) -> io::Result<()> {
     if let Some(txid) = &report.txid {
         let mode = if report.resumed { "resumed" } else { "applied" };
         writeln!(
@@ -1654,7 +1723,7 @@ fn load_receipt(path: &PathBuf) -> Result<ReceiptV1> {
     Ok(receipt)
 }
 
-fn build_options(cli: &Cli) -> Result<DiscoverOptions> {
+pub(crate) fn build_options(cli: &Cli) -> Result<DiscoverOptions> {
     let custom_home = cli.home.is_some();
     let home_dir = if let Some(path) = &cli.home {
         absolutize_path(path)?
@@ -1938,4 +2007,14 @@ fn utc_now_iso8601() -> String {
     let year = if month <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_cli_command_graph_passes_debug_assert() {
+        super::Cli::command().debug_assert();
+    }
 }

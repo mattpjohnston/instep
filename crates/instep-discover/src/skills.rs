@@ -35,7 +35,9 @@ pub enum SkillResolveError {
     #[error("invalid skill source '{id}': {detail}")]
     InvalidSkill { id: String, detail: String },
 
-    #[error("skill name collision for '{skill_name}': declared by both '{first}' and '{second}'")]
+    #[error(
+        "skill name collision for '{skill_name}': declared by both '{first}' and '{second}' (pass --id <existing-id> to update an existing source or remove one)"
+    )]
     Collision {
         skill_name: String,
         first: String,

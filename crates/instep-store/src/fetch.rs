@@ -330,6 +330,14 @@ pub fn codex_overlay_dir_for_digest(
         .join(format!("{hex}-codex-manual")))
 }
 
+/// Resolved remote git reference (`commit` SHA plus canonical remote ref name such as
+/// `refs/heads/main`, `refs/tags/v1.0`, or `HEAD`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRemoteRef {
+    pub commit: String,
+    pub full_ref: String,
+}
+
 /// Resolve a remote git ref (branch, tag, or `HEAD` when `None`) to a full 40/64-character hex
 /// commit SHA without cloning the repository.
 ///
@@ -342,6 +350,21 @@ pub fn resolve_remote_ref(
     git_ref: Option<&str>,
     opts: &StoreFetchOptions,
 ) -> Result<String, StoreError> {
+    resolve_remote_ref_detailed(repo_url, git_ref, opts).map(|r| r.commit)
+}
+
+/// Resolve a remote git ref to both its pinned commit SHA and canonical full ref name
+/// (`refs/heads/...`, `refs/tags/...`, or `HEAD`).
+///
+/// # Errors
+///
+/// Returns [`StoreError::InvalidSourceUrl`], [`StoreError::GitCommandFailed`],
+/// [`StoreError::GitTimeout`], or [`StoreError::InvalidCommitSha`].
+pub fn resolve_remote_ref_detailed(
+    repo_url: &str,
+    git_ref: Option<&str>,
+    opts: &StoreFetchOptions,
+) -> Result<ResolvedRemoteRef, StoreError> {
     validate_source_url(repo_url)?;
     let target_ref = git_ref.unwrap_or("HEAD");
     if target_ref.is_empty()
@@ -356,11 +379,20 @@ pub fn resolve_remote_ref(
         });
     }
     if validate_commit_sha(target_ref).is_ok() {
-        return Ok(target_ref.to_ascii_lowercase());
+        let lower = target_ref.to_ascii_lowercase();
+        return Ok(ResolvedRemoteRef {
+            commit: lower.clone(),
+            full_ref: lower,
+        });
     }
 
     let mut args = vec!["ls-remote".to_owned(), "--".to_owned(), repo_url.to_owned()];
-    if target_ref == "HEAD" || target_ref.starts_with("refs/") {
+    if target_ref == "HEAD" {
+        args.push(target_ref.to_owned());
+    } else if target_ref.starts_with("refs/tags/") {
+        args.push(target_ref.to_owned());
+        args.push(format!("{target_ref}^{{}}"));
+    } else if target_ref.starts_with("refs/") {
         args.push(target_ref.to_owned());
     } else {
         args.push(format!("refs/heads/{target_ref}"));
@@ -375,9 +407,17 @@ pub fn resolve_remote_ref(
     })
 }
 
-fn parse_ls_remote_output(text: &str, target_ref: &str) -> Option<String> {
-    let mut exact_match: Option<String> = None;
-    let mut peeled_tag: Option<String> = None;
+fn parse_ls_remote_output(text: &str, target_ref: &str) -> Option<ResolvedRemoteRef> {
+    let mut exact_match: Option<ResolvedRemoteRef> = None;
+    let mut peeled_tag: Option<ResolvedRemoteRef> = None;
+    let tag_full = if target_ref.starts_with("refs/tags/") {
+        target_ref.to_owned()
+    } else {
+        format!("refs/tags/{target_ref}")
+    };
+    let head_full = format!("refs/heads/{target_ref}");
+    let peeled_name = format!("{tag_full}^{{}}");
+
     for line in text.lines() {
         let Some((sha, name)) = line.split_once('\t') else {
             continue;
@@ -386,14 +426,17 @@ fn parse_ls_remote_output(text: &str, target_ref: &str) -> Option<String> {
             continue;
         }
         let lower_sha = sha.to_ascii_lowercase();
-        if name == target_ref
-            || name == format!("refs/heads/{target_ref}")
-            || name == format!("refs/tags/{target_ref}")
-        {
-            exact_match = Some(lower_sha.clone());
+        if name == target_ref || name == head_full || name == tag_full {
+            exact_match = Some(ResolvedRemoteRef {
+                commit: lower_sha.clone(),
+                full_ref: name.to_owned(),
+            });
         }
-        if name == format!("refs/tags/{target_ref}^{{}}") {
-            peeled_tag = Some(lower_sha);
+        if name == peeled_name {
+            peeled_tag = Some(ResolvedRemoteRef {
+                commit: lower_sha,
+                full_ref: tag_full.clone(),
+            });
         }
     }
     peeled_tag.or(exact_match)
@@ -1871,7 +1914,7 @@ fn wait_child_bounded(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ls_remote_output;
+    use super::{ResolvedRemoteRef, parse_ls_remote_output};
 
     #[test]
     fn ls_remote_parser_requires_exact_ref_and_prefers_peeled_tags() {
@@ -1883,12 +1926,25 @@ mod tests {
         );
         assert_eq!(parse_ls_remote_output(&output, "main"), None);
         assert_eq!(
-            parse_ls_remote_output(&output, "foo/main").as_deref(),
-            Some(sha_a.as_str())
+            parse_ls_remote_output(&output, "foo/main"),
+            Some(ResolvedRemoteRef {
+                commit: sha_a,
+                full_ref: "refs/heads/foo/main".to_owned(),
+            })
         );
         assert_eq!(
-            parse_ls_remote_output(&output, "v1.0").as_deref(),
-            Some(sha_c.as_str())
+            parse_ls_remote_output(&output, "v1.0"),
+            Some(ResolvedRemoteRef {
+                commit: sha_c.clone(),
+                full_ref: "refs/tags/v1.0".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_ls_remote_output(&output, "refs/tags/v1.0"),
+            Some(ResolvedRemoteRef {
+                commit: sha_c,
+                full_ref: "refs/tags/v1.0".to_owned(),
+            })
         );
     }
 }
