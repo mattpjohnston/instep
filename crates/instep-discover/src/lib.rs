@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod import;
+pub mod skills;
 mod t3_json;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +25,7 @@ pub use import::{
     ImportBundle, ImportConflict, ImportConflictKind, ImportError, ImportSummary,
     import_host_setup, import_host_setup_with_config_dir,
 };
+pub use skills::{SkillResolveError, resolve_local_skills};
 
 /// Errors returned by read-only discovery.
 #[derive(Debug, Error)]
@@ -62,7 +64,7 @@ pub struct DiscoverOptions {
 }
 
 /// Reserved client-owned directories that must never be counted as shared skills.
-const RESERVED_SKILL_DIRS: &[&str] = &["synced", ".system", ".trash", ".staging"];
+pub(crate) const RESERVED_SKILL_DIRS: &[&str] = &["synced", ".system", ".trash", ".staging"];
 
 /// Filenames of protected credential stores that Instep refuses to open, even through symlinks.
 const PROTECTED_FILENAMES: &[&str] = &[
@@ -83,7 +85,7 @@ const PROTECTED_DIR_COMPONENTS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube"];
 /// Protected key/certificate extensions.
 const PROTECTED_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx"];
 
-enum PathSafety {
+pub(crate) enum PathSafety {
     Clean { is_symlink: bool },
     Missing,
     BrokenSymlink,
@@ -91,7 +93,7 @@ enum PathSafety {
     IoError(String),
 }
 
-enum SafeRead {
+pub(crate) enum SafeRead {
     Ok(String),
     Missing,
     Protected { resolved: String },
@@ -232,7 +234,10 @@ fn is_mixed_state_manifest_target(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(".claude.json"))
 }
 
-fn check_manifest_mixed_state(path: &Path, home: &Path) -> Result<(), ManifestReadError> {
+pub(crate) fn check_manifest_mixed_state(
+    path: &Path,
+    home: &Path,
+) -> Result<(), ManifestReadError> {
     let norm = normalize_home_path(path, home);
     if is_mixed_state_manifest_target(path) {
         return Err(ManifestReadError::ProtectedTarget {
@@ -463,7 +468,7 @@ fn is_protected_path(path: &Path) -> bool {
     false
 }
 
-fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
+pub(crate) fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
     if is_protected_path(path) {
         return PathSafety::Protected {
             resolved: normalize_home_path(path, home),
@@ -517,7 +522,7 @@ fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
     }
 }
 
-fn safe_read_to_string(path: &Path, home: &Path) -> SafeRead {
+pub(crate) fn safe_read_to_string(path: &Path, home: &Path) -> SafeRead {
     if let Err(ManifestReadError::ProtectedTarget { resolved, .. }) =
         check_manifest_mixed_state(path, home)
     {
@@ -636,7 +641,7 @@ fn scan_shared_skills(sink: &mut ScanSink<'_>) -> Vec<SkillEntry> {
     skills
 }
 
-fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     let Some(rest) = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))
@@ -687,7 +692,7 @@ fn parse_yaml_bool(value: &str) -> Option<bool> {
     }
 }
 
-fn frontmatter_disables_model_invocation(fm: &str) -> bool {
+pub(crate) fn frontmatter_disables_model_invocation(fm: &str) -> bool {
     for line in fm.lines() {
         // Top-level YAML key only (zero leading indentation).
         if line.starts_with(' ') || line.starts_with('\t') {
@@ -705,7 +710,7 @@ fn frontmatter_disables_model_invocation(fm: &str) -> bool {
 /// Parses `agents/openai.yaml` checking direct `policy.allow_implicit_invocation == false`
 /// while rejecting nested mappings (such as `policy.other.allow_implicit_invocation`)
 /// and honoring inline YAML comments (such as `policy: # comment`).
-fn codex_yaml_disables_implicit_invocation(content: &str) -> bool {
+pub(crate) fn codex_yaml_disables_implicit_invocation(content: &str) -> bool {
     let mut in_policy_section = false;
     let mut child_indent: Option<usize> = None;
 

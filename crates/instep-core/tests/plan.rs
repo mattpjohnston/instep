@@ -180,6 +180,7 @@ claude_rules = false
         copilot_home: Some("/opt/custom-copilot".to_owned()),
         opencode_config: Some("/home/dev/.config/opencode/opencode.json".to_owned()),
         amp_config: None,
+        skill_dir_aliases: BTreeMap::new(),
     };
 
     let ledger = OwnershipLedger::empty();
@@ -532,5 +533,258 @@ url = "https://docs.example.com/mcp"
             .any(|op| matches!(op, PlanOp::JsonKeySliceRemoveMcp { .. })),
         "existing managed T3 Code MCP entry must not be pruned when Claude is hands_off"
     );
+    Ok(())
+}
+
+#[test]
+fn plan_projects_files_and_portable_agents() -> TestResult {
+    let manifest_raw = r#"
+schema = "instep.manifest/v1"
+
+[[files]]
+id = "stacks-doc"
+source = "${HOME}/dotfiles/agents/stacks.md"
+target = "${HOME}/.agents/stacks.md"
+
+[[files]]
+id = "pi-settings"
+source = "${HOME}/dotfiles/pi/templates/settings.json"
+target = "${HOME}/.pi/agent/settings.json"
+mode = "seed-once"
+
+[agents.scout]
+description = "Read-only scout: bounded checks"
+instructions = "Return concise file and line evidence."
+read_only = true
+
+[agents.scout.models.claude]
+model = "opus"
+effort = "high"
+
+[agents.scout.models.codex]
+model = "gpt-6.3-astra"
+effort = "high"
+"#;
+    let facts = HostFacts {
+        os: "macos".to_owned(),
+        arch: "aarch64".to_owned(),
+        distro: None,
+        host: "mbp".to_owned(),
+        profile: None,
+        roles: BTreeSet::new(),
+        harnesses_installed: BTreeSet::from([
+            HarnessId::Claude,
+            HarnessId::Codex,
+            HarnessId::OpenCode,
+        ]),
+        env_set: BTreeSet::new(),
+    };
+    let resolved = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::Base,
+            label: "profile.toml".to_owned(),
+            manifest: parse_manifest_toml(manifest_raw, "profile.toml")?,
+        }],
+        &facts,
+        &InterpolationVars::with_home("/home/dev"),
+    )?;
+    let snapshot = sample_snapshot(
+        &[HarnessId::Claude, HarnessId::Codex, HarnessId::OpenCode],
+        Vec::new(),
+    );
+    let plan = build_plan(
+        &resolved,
+        &snapshot,
+        &OwnershipLedger::empty(),
+        &PlanPaths::with_home("/home/dev"),
+    );
+
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::EnsureSymlink { dst, src, .. }
+            if dst == "/home/dev/.agents/stacks.md" && src == "/home/dev/dotfiles/agents/stacks.md"
+    )));
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::SeedOnceFile { dst, .. } if dst == "/home/dev/.pi/agent/settings.json"
+    )));
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::WriteManagedFile { dst, content, harness: Some(HarnessId::Claude), .. }
+            if dst == "/home/dev/.claude/agents/scout.md"
+                && content.contains("model: opus")
+                && content.contains("disallowedTools: Edit, Write, NotebookEdit")
+    )));
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::WriteManagedFile { dst, content, harness: Some(HarnessId::Codex), .. }
+            if dst == "/home/dev/.codex/agents/scout.toml"
+                && content.contains("model = \"gpt-6.3-astra\"")
+                && content.contains("sandbox_mode = \"read-only\"")
+    )));
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::WriteManagedFile { dst, content, harness: Some(HarnessId::OpenCode), .. }
+            if dst == "/home/dev/.config/opencode/agents/scout.md"
+                && content.contains("mode: subagent")
+                && content.contains("write: false")
+    )));
+    Ok(())
+}
+
+#[test]
+fn plan_unifies_materialized_skills_and_protects_immutable_store_sidecar() -> TestResult {
+    let resolved = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::Base,
+            label: "profile.toml".to_owned(),
+            manifest: parse_manifest_toml("schema = \"instep.manifest/v1\"\n", "profile.toml")?,
+        }],
+        &HostFacts::default(),
+        &InterpolationVars::with_home("/home/dev"),
+    )?;
+    let snapshot = sample_snapshot(
+        &[HarnessId::Claude, HarnessId::Codex, HarnessId::Antigravity],
+        Vec::new(),
+    );
+    let materialized = vec![
+        instep_core::MaterializedSkill {
+            name: "rust-craft".to_owned(),
+            source_path: "/home/dev/dotfiles/agents/skills/rust-craft".to_owned(),
+            manual_only: true,
+            has_codex_manual_policy: false,
+            immutable_source: false,
+            harnesses: Vec::new(),
+            target: None,
+            repo_root: None,
+        },
+        instep_core::MaterializedSkill {
+            name: "store-manual".to_owned(),
+            source_path: "/home/dev/.cache/instep/store/abc".to_owned(),
+            manual_only: true,
+            has_codex_manual_policy: false,
+            immutable_source: true,
+            harnesses: Vec::new(),
+            target: None,
+            repo_root: None,
+        },
+    ];
+    let plan = instep_core::build_plan_with_skills(
+        &resolved,
+        &snapshot,
+        &OwnershipLedger::empty(),
+        &PlanPaths::with_home("/home/dev"),
+        &materialized,
+    );
+
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::EnsureSymlink { dst, src, .. }
+            if dst == "/home/dev/.agents/skills/rust-craft"
+                && src == "/home/dev/dotfiles/agents/skills/rust-craft"
+    )));
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::EnsureSymlink { dst, src, harness: Some(HarnessId::Claude), .. }
+            if dst == "/home/dev/.claude/skills/rust-craft"
+                && src == "/home/dev/.agents/skills/rust-craft"
+    )));
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::WriteCodexManualSidecar { dst, skill_name, .. }
+            if dst == "/home/dev/dotfiles/agents/skills/rust-craft/agents/openai.yaml"
+                && skill_name == "rust-craft"
+    )));
+    assert!(plan.skips.iter().any(|s| {
+        s.dst == "/home/dev/.cache/instep/store/abc/agents/openai.yaml"
+            && s.reason.contains("immutable")
+    }));
+    Ok(())
+}
+
+#[test]
+fn plan_merges_read_only_with_disallowed_tools_quotes_yaml_and_avoids_self_symlink() -> TestResult {
+    let manifest_raw = r#"
+schema = "instep.manifest/v1"
+
+[agents.true]
+description = "Read-only scout with Bash disabled"
+instructions = "Inspect only."
+read_only = true
+disallowed_tools = ["Bash"]
+"#;
+    let facts = HostFacts {
+        os: "macos".to_owned(),
+        arch: "aarch64".to_owned(),
+        distro: None,
+        host: "mbp".to_owned(),
+        profile: None,
+        roles: BTreeSet::new(),
+        harnesses_installed: BTreeSet::from([
+            HarnessId::Claude,
+            HarnessId::Codex,
+            HarnessId::OpenCode,
+        ]),
+        env_set: BTreeSet::new(),
+    };
+    let resolved = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::Base,
+            label: "profile.toml".to_owned(),
+            manifest: parse_manifest_toml(manifest_raw, "profile.toml")?,
+        }],
+        &facts,
+        &InterpolationVars::with_home("/home/dev"),
+    )?;
+    let snapshot = sample_snapshot(
+        &[HarnessId::Claude, HarnessId::Codex, HarnessId::OpenCode],
+        Vec::new(),
+    );
+    let materialized = vec![instep_core::MaterializedSkill {
+        name: "direct-claude".to_owned(),
+        source_path: "/home/dev/dotfiles/skills/direct-claude".to_owned(),
+        manual_only: false,
+        has_codex_manual_policy: false,
+        immutable_source: false,
+        harnesses: vec![HarnessId::Claude],
+        target: Some("/home/dev/.claude/skills".to_owned()),
+        repo_root: None,
+    }];
+    let plan = instep_core::build_plan_with_skills(
+        &resolved,
+        &snapshot,
+        &OwnershipLedger::empty(),
+        &PlanPaths::with_home("/home/dev"),
+        &materialized,
+    );
+
+    // Claude merges read_only + disallowed_tools and quotes YAML keyword name "true".
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::WriteManagedFile { dst, content, harness: Some(HarnessId::Claude), .. }
+            if dst == "/home/dev/.claude/agents/true.md"
+                && content.contains("name: \"true\"")
+                && content.contains("disallowedTools: Edit, Write, NotebookEdit, Bash")
+    )));
+    // OpenCode merges write, edit, bash into tools map.
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::WriteManagedFile { dst, content, harness: Some(HarnessId::OpenCode), .. }
+            if dst == "/home/dev/.config/opencode/agents/true.md"
+                && content.contains("write: false")
+                && content.contains("edit: false")
+                && content.contains("bash: false")
+    )));
+    // Codex cannot express per-tool disallowed_tools so emits an explicit skip instead of silently dropping it.
+    assert!(plan.skips.iter().any(|s| {
+        s.dst == "/home/dev/.codex/agents/true.toml" && s.reason.contains("disallowed_tools")
+    }));
+    // Custom target == ~/.claude/skills must link to real source, NEVER to itself!
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::EnsureSymlink { dst, src, .. }
+            if dst == "/home/dev/.claude/skills/direct-claude"
+                && src == "/home/dev/dotfiles/skills/direct-claude"
+    )));
     Ok(())
 }

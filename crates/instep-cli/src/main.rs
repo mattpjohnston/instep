@@ -14,21 +14,21 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use instep_core::{
     CompareReport, EvidenceGrade, ExplainReport, HarnessId, HostFacts, InterpolationVars,
     JsoncMcpLayout, LayerExplainReport, LayerKind, ManifestInput, PlanOp, ProjectionPlan,
-    RECEIPT_SCHEMA_V1, ReceiptV1, RedactionMode, ScanReport, build_plan, collect_referenced_bins,
-    compare_receipts, diagnose, explain, explain_layered_resource, parse_manifest_toml,
-    receipt_v1_json_schema, resolve_layers, to_receipt,
+    RECEIPT_SCHEMA_V1, ReceiptV1, RedactionMode, ScanReport, build_plan_with_skills,
+    collect_referenced_bins, compare_receipts, diagnose, explain, explain_layered_resource,
+    parse_manifest_toml, receipt_v1_json_schema, resolve_layers, to_receipt,
 };
 use instep_discover::{
     DiscoverError, DiscoverOptions, ImportError, ImportSummary, ManifestReadError,
-    detect_installed_harnesses, detect_linux_distro, discover_host,
+    SkillResolveError, detect_installed_harnesses, detect_linux_distro, discover_host,
     import_host_setup_with_config_dir, normalize_home_path, read_manifest_file,
-    resolve_binary_in_path, verify_repo_local_gitignored,
+    resolve_binary_in_path, resolve_local_skills, verify_repo_local_gitignored,
 };
 use instep_edit::{
     ApplyHooks, ApplyReport, EditError, RollbackReport, apply_plan,
     ensure_not_mixed_state_non_slice, ensure_not_protected_target, ensure_not_reserved_skill_dir,
-    filter_noop_ops, find_unfinished_tx, load_ledger, plan_paths_from_discover_options, resume_tx,
-    rollback_tx,
+    filter_noop_ops, find_unfinished_tx, load_ledger, plan_paths_from_discover_options,
+    populate_skill_dir_aliases, resume_tx, rollback_tx,
 };
 use instep_store::{
     GitRefTransition, InstepLock, LOCK_SCHEMA_V1, LockedSkill, SecurityDiffReport,
@@ -304,6 +304,10 @@ fn is_missing_input_error(err: &anyhow::Error) -> bool {
             || matches!(
                 cause.downcast_ref::<ManifestReadError>(),
                 Some(ManifestReadError::NotFound(_))
+            )
+            || matches!(
+                cause.downcast_ref::<SkillResolveError>(),
+                Some(SkillResolveError::NotFound { .. })
             )
             || matches!(
                 cause.downcast_ref::<StoreError>(),
@@ -605,10 +609,14 @@ fn build_filtered_plan(
     let facts = build_host_facts(options, manifest, harnesses_installed);
     let vars = build_interpolation_vars(cli, options, manifest, &inputs)?;
     let resolved = resolve_layers(&inputs, &facts, &vars)?;
+    let repo_root_path = vars.repo_root.as_deref().map(Path::new);
+    let materialized = resolve_local_skills(&resolved, &options.home_dir, repo_root_path)?;
     let ledger = load_ledger(state_dir)?;
     let mut plan_paths = plan_paths_from_discover_options(options);
     plan_paths.repo_root = vars.repo_root;
-    let raw_plan = build_plan(&resolved, &snapshot, &ledger, &plan_paths);
+    populate_skill_dir_aliases(&mut plan_paths, &materialized, &ledger);
+    let raw_plan =
+        build_plan_with_skills(&resolved, &snapshot, &ledger, &plan_paths, &materialized);
     Ok(filter_noop_ops(&raw_plan, &options.home_dir)?)
 }
 
@@ -1283,6 +1291,14 @@ fn render_plan(plan: &ProjectionPlan, home: &Path, out: &mut impl Write) -> io::
     Ok(())
 }
 
+fn jsonc_mcp_prefix(v2_servers_wrapper: bool, amp_mcp_key: bool) -> &'static str {
+    match JsoncMcpLayout::from_flags(v2_servers_wrapper, amp_mcp_key) {
+        Some(JsoncMcpLayout::OpenCodeV2) => "mcp.servers",
+        Some(JsoncMcpLayout::AmpMcpServers) => "amp.mcpServers",
+        Some(JsoncMcpLayout::McpServers) | None => "mcpServers",
+    }
+}
+
 fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
     let norm = |p: &str| normalize_home_path(Path::new(p), home);
     match op {
@@ -1291,6 +1307,9 @@ fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
         }
         PlanOp::SeedOnceFile { dst, src, .. } => {
             ("SEED", format!("{} <- {}", norm(dst), norm(src)))
+        }
+        PlanOp::WriteManagedFile { dst, reason, .. } => {
+            ("WRITE", format!("{} ({reason})", norm(dst)))
         }
         PlanOp::WriteCodexManualSidecar {
             skill_name, dst, ..
@@ -1329,11 +1348,7 @@ fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
             amp_mcp_key,
             ..
         } => {
-            let prefix = match JsoncMcpLayout::from_flags(*v2_servers_wrapper, *amp_mcp_key) {
-                Some(JsoncMcpLayout::OpenCodeV2) => "mcp.servers",
-                Some(JsoncMcpLayout::AmpMcpServers) => "amp.mcpServers",
-                Some(JsoncMcpLayout::McpServers) | None => "mcpServers",
-            };
+            let prefix = jsonc_mcp_prefix(*v2_servers_wrapper, *amp_mcp_key);
             (
                 "JSONC-SET",
                 format!("{} {prefix}.{server_name} ({harness})", norm(file)),
@@ -1346,11 +1361,7 @@ fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
             v2_servers_wrapper,
             amp_mcp_key,
         } => {
-            let prefix = match JsoncMcpLayout::from_flags(*v2_servers_wrapper, *amp_mcp_key) {
-                Some(JsoncMcpLayout::OpenCodeV2) => "mcp.servers",
-                Some(JsoncMcpLayout::AmpMcpServers) => "amp.mcpServers",
-                Some(JsoncMcpLayout::McpServers) | None => "mcpServers",
-            };
+            let prefix = jsonc_mcp_prefix(*v2_servers_wrapper, *amp_mcp_key);
             (
                 "JSONC-DEL",
                 format!("{} {prefix}.{server_name} ({harness})", norm(file)),

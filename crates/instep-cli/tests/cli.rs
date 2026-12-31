@@ -3639,3 +3639,1222 @@ fn cli_init_import_handles_xdg_config_symlinked_parents_duplicate_aliases_and_id
     );
     Ok(())
 }
+
+#[cfg(unix)]
+fn setup_files_agents_skills_fixture(home: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".gemini/config"))?;
+    fs::create_dir_all(home.join(".config/opencode"))?;
+    write_file(&home.join("dotfiles/agents/stacks.md"), "# Stacks\n")?;
+    write_file(&home.join("dotfiles/pi/settings.json"), "{}\n")?;
+    write_file(
+        &home.join("dotfiles/skills/rust-craft/SKILL.md"),
+        "---\nname: rust-craft\ndescription: Rust guide\n---\n# Rust\n",
+    )?;
+    write_file(
+        &home.join("dotfiles/skills/manual-tool/SKILL.md"),
+        "---\nname: manual-tool\ndescription: Manual tool\ndisable-model-invocation: true\n---\n# Manual\n",
+    )?;
+    write_file(
+        &home.join("dotfiles/skills/skip-me/SKILL.md"),
+        "---\nname: skip-me\ndescription: Excluded\n---\n# Skip\n",
+    )?;
+    write_file(
+        &home.join("extra/standalone/SKILL.md"),
+        "---\nname: standalone\ndescription: Single dir skill\n---\n# Solo\n",
+    )?;
+
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        r#"
+schema = "instep.manifest/v1"
+
+[[files]]
+id = "stacks"
+source = "${HOME}/dotfiles/agents/stacks.md"
+target = "${HOME}/.agents/stacks.md"
+
+[[files]]
+id = "pi-settings"
+source = "${HOME}/dotfiles/pi/settings.json"
+target = "${HOME}/.pi/agent/settings.json"
+mode = "seed-once"
+
+[agents.scout]
+description = "Read-only scout."
+instructions = "Return file and line evidence."
+read_only = true
+
+[agents.scout.models.claude]
+model = "opus"
+
+[agents.scout.models.codex]
+model = "gpt-6.3-astra"
+
+[[skills]]
+id = "dot-skills"
+source = { kind = "local", path = "${HOME}/dotfiles/skills" }
+exclude = ["skip-me"]
+rename = { rust-craft = "rust-pro" }
+
+[[skills]]
+id = "solo-skill"
+source = { kind = "local", path = "${HOME}/extra/standalone" }
+"#,
+    )?;
+    Ok(profile)
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_files_portable_agents_and_local_skills_materialize_apply_noop_and_rollback() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    let profile = setup_files_agents_skills_fixture(&home)?;
+
+    // Single apply from an EMPTY ~/.agents/skills/ must materialize files, agents, skills,
+    // Claude/Antigravity mirrors, AND Codex manual sidecar in one atomic transaction!
+    let apply = Command::new(instep_bin())
+        .args(["apply", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .args(["--profile"])
+        .arg(&profile)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let report: instep_edit::ApplyReport = serde_json::from_slice(&apply.stdout)?;
+    let txid = report.txid.ok_or("expected txid")?;
+
+    assert!(home.join(".agents/stacks.md").exists());
+    assert!(home.join(".pi/agent/settings.json").is_file());
+    assert!(fs::read_to_string(home.join(".claude/agents/scout.md"))?.contains("model: opus"));
+    assert!(
+        fs::read_to_string(home.join(".codex/agents/scout.toml"))?
+            .contains("sandbox_mode = \"read-only\"")
+    );
+    assert!(
+        fs::read_to_string(home.join(".config/opencode/agents/scout.md"))?
+            .contains("mode: subagent")
+    );
+    assert!(home.join(".agents/skills/rust-pro/SKILL.md").exists());
+    assert!(home.join(".claude/skills/rust-pro/SKILL.md").exists());
+    assert!(
+        home.join(".gemini/config/skills/rust-pro/SKILL.md")
+            .exists()
+    );
+    assert!(home.join(".agents/skills/standalone/SKILL.md").exists());
+    assert!(!home.join(".agents/skills/skip-me").exists());
+    assert!(
+        home.join(".agents/skills/manual-tool/agents/openai.yaml")
+            .is_file()
+    );
+
+    // Second plan must be a strict 0-op no-op (exit 0).
+    let plan2 = Command::new(instep_bin())
+        .args(["plan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .args(["--profile"])
+        .arg(&profile)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        plan2.status.code(),
+        Some(0),
+        "expected converged plan; stdout={}",
+        String::from_utf8_lossy(&plan2.stdout)
+    );
+
+    // Rollback must cleanly remove all created files, agents, symlinks, and Codex sidecar.
+    let rb = Command::new(instep_bin())
+        .args(["rollback", &txid, "--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        rb.status.code(),
+        Some(0),
+        "rollback stderr={}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    assert!(!home.join(".agents/skills/rust-pro").exists());
+    assert!(!home.join(".claude/agents/scout.md").exists());
+    assert!(
+        !home
+            .join(".agents/skills/manual-tool/agents/openai.yaml")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_skill_retarget_single_pass_removal_repo_coexistence_and_symlink_escape_refused() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    for d in [".claude", ".codex", ".gemini/config"] {
+        fs::create_dir_all(home.join(d))?;
+    }
+    write_file(
+        &home.join("src-v1/review/SKILL.md"),
+        "---\nname: review\ndescription: v1\ndisable-model-invocation: true\n---\n# v1\n",
+    )?;
+    write_file(
+        &home.join("src-v2/review/SKILL.md"),
+        "---\nname: review\ndescription: v2\ndisable-model-invocation: true\n---\n# v2\n",
+    )?;
+    write_file(
+        &repo.join("skills/review/SKILL.md"),
+        "---\nname: review\ndescription: repo review\n---\n# Repo review\n",
+    )?;
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"g\"\nsource = { kind = \"local\", path = \"${HOME}/src-v1\" }\n",
+    )?;
+    write_file(
+        &repo.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"${REPO_ROOT}/skills\" }\n",
+    )?;
+    let run_apply = || -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(Command::new(instep_bin())
+            .args(["apply", "--json", "--home"])
+            .arg(&home)
+            .args(["--cwd"])
+            .arg(&repo)
+            .args(["--profile"])
+            .arg(&profile)
+            .args(["--state-dir"])
+            .arg(&state)
+            .output()?)
+    };
+
+    // 1. Global `review` and repo `review` coexist without clobbering global mirrors.
+    assert_eq!(run_apply()?.status.code(), Some(0));
+    assert!(
+        home.join(".agents/skills/review/agents/openai.yaml")
+            .is_file()
+    );
+    assert!(home.join(".claude/skills/review/SKILL.md").exists());
+    assert!(repo.join(".agents/skills/review/SKILL.md").exists());
+    assert!(repo.join(".claude/skills/review/SKILL.md").exists());
+
+    // 2. Retargeting global manual skill writes src-v2/agents/openai.yaml in ONE apply!
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"g\"\nsource = { kind = \"local\", path = \"${HOME}/src-v2\" }\n",
+    )?;
+    assert_eq!(run_apply()?.status.code(), Some(0));
+    assert!(home.join("src-v2/review/agents/openai.yaml").is_file());
+
+    // 3. Removing global skill prunes sidecar, mirrors, AND shared link in ONE apply + rollback!
+    write_file(&profile, "schema = \"instep.manifest/v1\"\n")?;
+    let remove_out = run_apply()?;
+    assert_eq!(remove_out.status.code(), Some(0));
+    assert!(!home.join(".agents/skills/review").exists());
+    assert!(!home.join(".claude/skills/review").exists());
+    assert!(!home.join("src-v2/review/agents/openai.yaml").exists());
+    let rep: instep_edit::ApplyReport = serde_json::from_slice(&remove_out.stdout)?;
+    let txid = rep.txid.ok_or("expected remove txid")?;
+    let rb = Command::new(instep_bin())
+        .args(["rollback", &txid, "--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(rb.status.code(), Some(0));
+    assert!(home.join("src-v2/review/agents/openai.yaml").is_file());
+
+    // 4. Repo skill symlink pointing outside repo must be refused (exit 2) without writing outside!
+    let outside = tmp.path().join("outside/victim");
+    write_file(
+        &outside.join("SKILL.md"),
+        "---\nname: victim\ndescription: outside\ndisable-model-invocation: true\n---\n",
+    )?;
+    link(&outside, &repo.join("skills/victim"))?;
+    assert_eq!(run_apply()?.status.code(), Some(2));
+    assert!(!outside.join("agents/openai.yaml").exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_skill_target_changes_rename_and_manual_swap_converge_with_scan() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    for d in [".claude", ".codex", ".gemini/config"] {
+        fs::create_dir_all(home.join(d))?;
+    }
+    write_file(
+        &home.join("src-a/foo/SKILL.md"),
+        "---\nname: foo\ndescription: manual a\ndisable-model-invocation: true\n---\n# A\n",
+    )?;
+    write_file(
+        &home.join("src-b/foo/SKILL.md"),
+        "---\nname: foo\ndescription: auto b\n---\n# B\n",
+    )?;
+    let profile = home.join(".config/instep/profile.toml");
+    let run_cmd = |sub: &str| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        let mut cmd = Command::new(instep_bin());
+        cmd.args([sub, "--json", "--home"])
+            .arg(&home)
+            .args(["--cwd"])
+            .arg(&repo);
+        if sub != "scan" {
+            cmd.args(["--profile"])
+                .arg(&profile)
+                .args(["--state-dir"])
+                .arg(&state);
+        }
+        Ok(cmd.output()?)
+    };
+
+    // B1: apply default target -> switch target to ~/.claude/skills -> switch back; all links resolve in 1 apply!
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src-a\" }\n",
+    )?;
+    assert_eq!(run_cmd("apply")?.status.code(), Some(0));
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src-a\" }\ntarget = \"${HOME}/.claude/skills\"\n",
+    )?;
+    assert_eq!(run_cmd("apply")?.status.code(), Some(0));
+    assert!(home.join(".claude/skills/foo/SKILL.md").exists());
+    assert!(home.join(".gemini/config/skills/foo/SKILL.md").exists());
+    assert!(!home.join(".agents/skills/foo").exists());
+    assert_eq!(run_cmd("plan")?.status.code(), Some(0));
+
+    // Switch back to default target, then rename foo -> bar (B2): sidecar must survive intact!
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src-a\" }\nrename = { foo = \"bar\" }\n",
+    )?;
+    assert_eq!(run_cmd("apply")?.status.code(), Some(0));
+    assert!(home.join(".agents/skills/bar/agents/openai.yaml").is_file());
+    assert!(home.join(".claude/skills/bar/SKILL.md").exists());
+    assert_eq!(run_cmd("plan")?.status.code(), Some(0));
+    assert_eq!(run_cmd("scan")?.status.code(), Some(0));
+
+    // B2 rollback: switch manual src-a -> non-manual src-b, apply, rollback -> never creates src-b/foo/agents/openai.yaml!
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src-b\" }\nrename = { foo = \"bar\" }\n",
+    )?;
+    let swap_out = run_cmd("apply")?;
+    assert_eq!(swap_out.status.code(), Some(0));
+    assert!(!home.join("src-a/foo/agents/openai.yaml").exists());
+    let rep: instep_edit::ApplyReport = serde_json::from_slice(&swap_out.stdout)?;
+    let txid = rep.txid.ok_or("expected swap txid")?;
+    let rb = Command::new(instep_bin())
+        .args(["rollback", &txid, "--home"])
+        .arg(&home)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(rb.status.code(), Some(0));
+    assert!(home.join("src-a/foo/agents/openai.yaml").is_file());
+    assert!(!home.join("src-b/foo/agents/openai.yaml").exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_manual_skill_harness_filter_and_symlinked_claude_skills_dir() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".codex"))?;
+    write_file(
+        &home.join(".agents/skills/foo/SKILL.md"),
+        "---\nname: foo\ndescription: manual\ndisable-model-invocation: true\n---\n# Foo\n",
+    )?;
+    // B4: ~/.claude/skills symlinked directly to ~/.agents/skills must NOT fail with unowned conflict!
+    link(&home.join(".agents/skills"), &home.join(".claude/skills"))?;
+
+    // B3: harnesses = ["claude"] on a shared manual skill in ~/.agents/skills MUST still write Codex sidecar!
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/.agents/skills\" }\nharnesses = [\"claude\"]\n",
+    )?;
+    let apply = Command::new(instep_bin())
+        .args(["apply", "--json", "--home"])
+        .arg(&home)
+        .args(["--cwd"])
+        .arg(&repo)
+        .args(["--profile"])
+        .arg(&profile)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(home.join(".agents/skills/foo/agents/openai.yaml").is_file());
+
+    // Both plan and scan must be completely clean (exit 0)!
+    let plan = Command::new(instep_bin())
+        .args(["plan", "--json", "--home"])
+        .arg(&home)
+        .args(["--cwd"])
+        .arg(&repo)
+        .args(["--profile"])
+        .arg(&profile)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(plan.status.code(), Some(0));
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(&home)
+        .args(["--cwd"])
+        .arg(&repo)
+        .output()?;
+    assert_eq!(
+        scan.status.code(),
+        Some(0),
+        "scan stdout={}",
+        String::from_utf8_lossy(&scan.stdout)
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_shared_skills_dir_layouts_converge() -> TestResult {
+    for case in [
+        "agents-to-claude",
+        "both-to-dot",
+        "both-to-dot-target",
+        "both-to-agent-skills-target",
+        "claude-to-agents-target",
+    ] {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&repo)?;
+        fs::create_dir_all(home.join(".claude"))?;
+        fs::create_dir_all(home.join(".agents"))?;
+        write_file(
+            &home.join("src/foo/SKILL.md"),
+            "---\nname: foo\ndescription: shared layout\n---\n# Foo\n",
+        )?;
+        let target_line = match case {
+            "agents-to-claude" => {
+                fs::create_dir_all(home.join(".claude/skills"))?;
+                link(&home.join(".claude/skills"), &home.join(".agents/skills"))?;
+                ""
+            }
+            "both-to-dot" | "both-to-dot-target" => {
+                fs::create_dir_all(home.join("dot/skills"))?;
+                link(&home.join("dot/skills"), &home.join(".agents/skills"))?;
+                link(&home.join("dot/skills"), &home.join(".claude/skills"))?;
+                if case == "both-to-dot-target" {
+                    "target = \"${HOME}/dot/skills\"\n"
+                } else {
+                    ""
+                }
+            }
+            "both-to-agent-skills-target" => {
+                fs::create_dir_all(home.join(".agent-skills"))?;
+                link(&home.join(".agent-skills"), &home.join(".agents/skills"))?;
+                link(&home.join(".agent-skills"), &home.join(".claude/skills"))?;
+                "target = \"${HOME}/.agent-skills\"\n"
+            }
+            _ => {
+                fs::create_dir_all(home.join(".agents/skills"))?;
+                link(&home.join(".agents/skills"), &home.join(".claude/skills"))?;
+                "target = \"${HOME}/.claude/skills\"\n"
+            }
+        };
+        let profile = home.join(".config/instep/profile.toml");
+        write_file(
+            &profile,
+            &format!(
+                "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = {{ kind = \"local\", path = \"${{HOME}}/src\" }}\n{target_line}"
+            ),
+        )?;
+        let apply = Command::new(instep_bin())
+            .args(["apply", "--json", "--home"])
+            .arg(&home)
+            .args(["--cwd"])
+            .arg(&repo)
+            .args(["--profile"])
+            .arg(&profile)
+            .args(["--state-dir"])
+            .arg(&state)
+            .output()?;
+        assert_eq!(
+            apply.status.code(),
+            Some(0),
+            "case={case} stderr={}",
+            String::from_utf8_lossy(&apply.stderr)
+        );
+        let report: ApplyReport = serde_json::from_slice(&apply.stdout)?;
+        let txid = report.txid.ok_or("expected txid")?;
+        assert!(home.join(".claude/skills/foo/SKILL.md").exists());
+        assert!(home.join(".agents/skills/foo/SKILL.md").exists());
+        let plan = Command::new(instep_bin())
+            .args(["plan", "--json", "--home"])
+            .arg(&home)
+            .args(["--cwd"])
+            .arg(&repo)
+            .args(["--profile"])
+            .arg(&profile)
+            .args(["--state-dir"])
+            .arg(&state)
+            .output()?;
+        assert_eq!(plan.status.code(), Some(0), "case={case} must converge");
+        let rb = Command::new(instep_bin())
+            .args(["rollback", &txid, "--json", "--home"])
+            .arg(&home)
+            .args(["--cwd"])
+            .arg(&repo)
+            .args(["--state-dir"])
+            .arg(&state)
+            .output()?;
+        assert_eq!(
+            rb.status.code(),
+            Some(0),
+            "case={case} rollback failed: {}",
+            String::from_utf8_lossy(&rb.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_repo_shared_skills_dir_layouts_converge_and_rollback() -> TestResult {
+    for case in ["claude-to-agents", "agents-to-claude"] {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(home.join(".claude"))?;
+        fs::create_dir_all(repo.join(".agents"))?;
+        fs::create_dir_all(repo.join(".claude"))?;
+        write_file(
+            &repo.join("local-skills/foo/SKILL.md"),
+            "---\nname: foo\ndescription: repo shared layout\n---\n# Foo\n",
+        )?;
+        if case == "claude-to-agents" {
+            fs::create_dir_all(repo.join(".agents/skills"))?;
+            link(Path::new("../.agents/skills"), &repo.join(".claude/skills"))?;
+        } else {
+            fs::create_dir_all(repo.join(".claude/skills"))?;
+            link(Path::new("../.claude/skills"), &repo.join(".agents/skills"))?;
+        }
+        write_file(
+            &repo.join(".agents/manifest.toml"),
+            "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"repo-skills\"\nsource = { kind = \"local\", path = \"local-skills\" }\n",
+        )?;
+        let apply = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+        assert_eq!(
+            apply.status.code(),
+            Some(0),
+            "case={case} stderr={}",
+            String::from_utf8_lossy(&apply.stderr)
+        );
+        let report: ApplyReport = serde_json::from_slice(&apply.stdout)?;
+        let txid = report.txid.ok_or("expected txid")?;
+        assert!(repo.join(".agents/skills/foo/SKILL.md").exists());
+        assert!(repo.join(".claude/skills/foo/SKILL.md").exists());
+        let plan = run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?;
+        assert_eq!(plan.status.code(), Some(0), "case={case} must converge");
+        let rb = run_instep_reconcile(&["rollback", &txid, "--json"], &home, &repo, &state)?;
+        assert_eq!(
+            rb.status.code(),
+            Some(0),
+            "case={case} rollback failed: {}",
+            String::from_utf8_lossy(&rb.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_chained_unowned_instruction_link_is_noop() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".agents"))?;
+    write_file(&home.join("dot/AGENTS.md"), "# Policy\n")?;
+    // 3-hop chain: CLAUDE.md -> .codex/AGENTS.md -> .agents/AGENTS.md -> dot/AGENTS.md
+    link(&home.join("dot/AGENTS.md"), &home.join(".agents/AGENTS.md"))?;
+    link(
+        &home.join(".agents/AGENTS.md"),
+        &home.join(".codex/AGENTS.md"),
+    )?;
+    link(
+        &home.join(".codex/AGENTS.md"),
+        &home.join(".claude/CLAUDE.md"),
+    )?;
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[instructions.global]\nsource = \"${HOME}/dot/AGENTS.md\"\nharnesses = [\"claude\", \"codex\"]\n",
+    )?;
+    let plan = Command::new(instep_bin())
+        .args(["plan", "--json", "--home"])
+        .arg(&home)
+        .args(["--cwd"])
+        .arg(&repo)
+        .args(["--profile"])
+        .arg(&profile)
+        .args(["--state-dir"])
+        .arg(&state)
+        .output()?;
+    assert_eq!(
+        plan.status.code(),
+        Some(0),
+        "multi-hop chained instruction link must be a no-op; stdout={}",
+        String::from_utf8_lossy(&plan.stdout)
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_dangling_skill_dir_alias_converges_and_updates() -> TestResult {
+    // Dangling repo link `.agents/skills -> ../.claude/skills` (fresh clone):
+    // apply -> plan (0 ops) -> apply (0 ops, link survives) -> source update -> rollback.
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(repo.join(".agents"))?;
+    fs::create_dir_all(repo.join(".claude"))?;
+    link(Path::new("../.claude/skills"), &repo.join(".agents/skills"))?;
+    write_file(
+        &repo.join("src1/foo/SKILL.md"),
+        "---\nname: foo\ndescription: v1\n---\n",
+    )?;
+    write_file(
+        &repo.join("src2/foo/SKILL.md"),
+        "---\nname: foo\ndescription: v2\n---\n",
+    )?;
+    write_file(
+        &repo.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"src1\" }\n",
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(repo.join(".agents/skills/foo/SKILL.md").exists());
+    assert!(repo.join(".claude/skills/foo/SKILL.md").exists());
+    write_file(
+        &repo.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"src2\" }\n",
+    )?;
+    let upd = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(upd.status.code(), Some(0));
+    let upd_report: ApplyReport = serde_json::from_slice(&upd.stdout)?;
+    let txid = upd_report.txid.ok_or("expected update txid")?;
+    assert!(
+        fs::read_to_string(repo.join(".agents/skills/foo/SKILL.md"))?.contains("description: v2")
+    );
+    assert_eq!(
+        run_instep_reconcile(&["rollback", &txid, "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(
+        fs::read_to_string(repo.join(".agents/skills/foo/SKILL.md"))?.contains("description: v1")
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_merged_skills_dirs_undeclare_and_rollback_home_and_repo() -> TestResult {
+    // 1. Home scope: apply with separate dirs (ledger owns both .agents/skills/foo and
+    // .claude/skills/foo), merge `.claude/skills -> .agents/skills`, then undeclare and rollback.
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    write_file(
+        &home.join("src/foo/SKILL.md"),
+        "---\nname: foo\ndescription: merge test\n---\n",
+    )?;
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src\" }\n",
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::remove_dir_all(home.join(".claude/skills"))?;
+    link(&home.join(".agents/skills"), &home.join(".claude/skills"))?;
+    assert_eq!(
+        run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    write_file(&profile, "schema = \"instep.manifest/v1\"\n")?;
+    let home_rm = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(home_rm.status.code(), Some(0));
+    let home_txid = serde_json::from_slice::<ApplyReport>(&home_rm.stdout)?
+        .txid
+        .ok_or("expected home prune txid")?;
+    assert!(!home.join(".agents/skills/foo").exists());
+    assert_eq!(
+        run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["rollback", &home_txid, "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(home.join(".agents/skills/foo/SKILL.md").exists());
+
+    let tmp2 = TempDir::new()?;
+    let h2 = tmp2.path().join("home");
+    let r2 = tmp2.path().join("repo");
+    let s2 = tmp2.path().join("state");
+    fs::create_dir_all(h2.join(".claude"))?;
+    write_file(
+        &r2.join("src/foo/SKILL.md"),
+        "---\nname: foo\ndescription: repo merge\n---\n",
+    )?;
+    write_file(
+        &r2.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"src\" }\n",
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply", "--json"], &h2, &r2, &s2)?
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::remove_dir_all(r2.join(".claude/skills"))?;
+    link(Path::new("../.agents/skills"), &r2.join(".claude/skills"))?;
+    write_file(
+        &r2.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n",
+    )?;
+    let repo_rm = run_instep_reconcile(&["apply", "--json"], &h2, &r2, &s2)?;
+    assert_eq!(repo_rm.status.code(), Some(0));
+    let repo_txid = serde_json::from_slice::<ApplyReport>(&repo_rm.stdout)?
+        .txid
+        .ok_or("expected repo prune txid")?;
+    assert!(!r2.join(".agents/skills/foo").exists());
+    assert_eq!(
+        run_instep_reconcile(&["plan", "--json"], &h2, &r2, &s2)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_instep_reconcile(&["rollback", &repo_txid, "--json"], &h2, &r2, &s2)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(r2.join(".agents/skills/foo/SKILL.md").exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_dangling_external_target_skills_dir_creates_target_and_converges() -> TestResult {
+    // 1. Home: both .agents/skills and .claude/skills link to missing dot/skills (no target).
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".agents"))?;
+    link(&home.join("dot/skills"), &home.join(".agents/skills"))?;
+    link(&home.join("dot/skills"), &home.join(".claude/skills"))?;
+    write_file(
+        &home.join("src1/foo/SKILL.md"),
+        "---\nname: foo\ndescription: v1\n---\n",
+    )?;
+    write_file(
+        &home.join("src2/foo/SKILL.md"),
+        "---\nname: foo\ndescription: v2\n---\n",
+    )?;
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src1\" }\n",
+    )?;
+    let apply = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "dangling dot/skills apply failed: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(home.join("dot/skills/foo/SKILL.md").exists());
+    assert!(home.join(".agents/skills/foo/SKILL.md").exists());
+    assert!(home.join(".claude/skills/foo/SKILL.md").exists());
+    assert_eq!(
+        run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Exercise replaced_aliases migration: add explicit `target = "${HOME}/dot/skills"` + update source.
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src2\" }\ntarget = \"${HOME}/dot/skills\"\n",
+    )?;
+    let mig = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(
+        mig.status.code(),
+        Some(0),
+        "alias migration failed: {}",
+        String::from_utf8_lossy(&mig.stderr)
+    );
+    let mig_report: ApplyReport = serde_json::from_slice(&mig.stdout)?;
+    let mig_txid = mig_report.txid.ok_or("expected migration txid")?;
+    assert!(fs::read_to_string(home.join("dot/skills/foo/SKILL.md"))?.contains("description: v2"));
+    assert_eq!(
+        run_instep_reconcile(&["rollback", &mig_txid, "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(fs::read_to_string(home.join("dot/skills/foo/SKILL.md"))?.contains("description: v1"));
+
+    assert_dangling_repo_target_and_escape_refusal()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_dangling_repo_target_and_escape_refusal() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(repo.join(".agents"))?;
+    link(Path::new("../shared/skills"), &repo.join(".agents/skills"))?;
+    write_file(
+        &repo.join("src/foo/SKILL.md"),
+        "---\nname: foo\ndescription: repo dangling\n---\n",
+    )?;
+    write_file(
+        &repo.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"src\" }\n",
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(repo.join("shared/skills/foo/SKILL.md").exists());
+    assert_eq!(
+        run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let tmp_esc = TempDir::new()?;
+    let esc_home = tmp_esc.path().join("home");
+    let esc_repo = tmp_esc.path().join("repo");
+    let esc_state = tmp_esc.path().join("state");
+    fs::create_dir_all(esc_home.join(".claude"))?;
+    fs::create_dir_all(esc_repo.join(".agents"))?;
+    link(
+        Path::new("../../outside/skills"),
+        &esc_repo.join(".agents/skills"),
+    )?;
+    write_file(
+        &esc_repo.join("src/foo/SKILL.md"),
+        "---\nname: foo\ndescription: escape\n---\n",
+    )?;
+    write_file(
+        &esc_repo.join(".agents/manifest.toml"),
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"src\" }\n",
+    )?;
+    let esc = run_instep_reconcile(&["apply", "--json"], &esc_home, &esc_repo, &esc_state)?;
+    assert_eq!(esc.status.code(), Some(2));
+    assert!(
+        !esc_state.join("tx").exists(),
+        "escaped target must not write WAL"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_reverse_merge_undeclare_and_swap() -> TestResult {
+    for repo_mode in [false, true] {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&repo)?;
+        fs::create_dir_all(home.join(".claude"))?;
+        let base = if repo_mode { &repo } else { &home };
+        write_file(
+            &base.join("src-a/foo/SKILL.md"),
+            "---\nname: foo\ndescription: a\n---\n",
+        )?;
+        write_file(
+            &base.join("src-b/bar/SKILL.md"),
+            "---\nname: bar\ndescription: b\n---\n",
+        )?;
+        let manifest = if repo_mode {
+            repo.join(".agents/manifest.toml")
+        } else {
+            home.join(".config/instep/profile.toml")
+        };
+        let src_a = if repo_mode { "src-a" } else { "${HOME}/src-a" };
+        let src_b = if repo_mode { "src-b" } else { "${HOME}/src-b" };
+        write_file(
+            &manifest,
+            &format!(
+                "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = {{ kind = \"local\", path = \"{src_a}\" }}\n"
+            ),
+        )?;
+        assert_eq!(
+            run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_dir_all(base.join(".claude/skills"))?;
+        fs::rename(base.join(".agents/skills"), base.join(".claude/skills"))?;
+        link(Path::new("../.claude/skills"), &base.join(".agents/skills"))?;
+        write_file(
+            &manifest,
+            &format!(
+                "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = {{ kind = \"local\", path = \"{src_b}\" }}\n"
+            ),
+        )?;
+        let swap = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+        assert_eq!(swap.status.code(), Some(0));
+        let swap_report: ApplyReport = serde_json::from_slice(&swap.stdout)?;
+        let swap_txid = swap_report.txid.ok_or("expected swap txid")?;
+        assert!(
+            fs::symlink_metadata(base.join(".claude/skills/foo")).is_err(),
+            "repo_mode={repo_mode}: old skill foo must be removed on swap"
+        );
+        assert!(base.join(".agents/skills/bar/SKILL.md").exists());
+        assert_eq!(
+            run_instep_reconcile(&["rollback", &swap_txid, "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(base.join(".agents/skills/foo/SKILL.md").exists());
+        assert!(fs::symlink_metadata(base.join(".claude/skills/bar")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_cross_scope_skill_alias_preserves_repo_ledger() -> TestResult {
+    // Cover both: (a) both home dirs linked to repo dirs with different sources, and
+    // (b) single home dir linked to repo dir sharing the same source path.
+    for both_dirs_linked in [true, false] {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let other = tmp.path().join("other");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(&other)?;
+        fs::create_dir_all(home.join(".claude"))?;
+        write_file(
+            &home.join("hsrc/foo/SKILL.md"),
+            "---\nname: foo\ndescription: home\n---\n",
+        )?;
+        write_file(
+            &repo.join("rsrc/foo/SKILL.md"),
+            "---\nname: foo\ndescription: repo\n---\n",
+        )?;
+        let home_src = if both_dirs_linked {
+            "${HOME}/hsrc".to_owned()
+        } else {
+            repo.join("rsrc").to_string_lossy().into_owned()
+        };
+        let profile = home.join(".config/instep/profile.toml");
+        write_file(
+            &profile,
+            &format!(
+                "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"h\"\nsource = {{ kind = \"local\", path = \"{home_src}\" }}\n"
+            ),
+        )?;
+        write_file(
+            &repo.join(".agents/manifest.toml"),
+            "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"rsrc\" }\n",
+        )?;
+        assert_eq!(
+            run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_dir_all(home.join(".agents/skills"))?;
+        link(&repo.join(".agents/skills"), &home.join(".agents/skills"))?;
+        if both_dirs_linked {
+            fs::remove_dir_all(home.join(".claude/skills"))?;
+            link(&repo.join(".claude/skills"), &home.join(".claude/skills"))?;
+        }
+        write_file(&profile, "schema = \"instep.manifest/v1\"\n")?;
+        assert_eq!(
+            run_instep_reconcile(&["apply", "--json"], &home, &other, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(
+            repo.join(".agents/skills/foo/SKILL.md").exists(),
+            "both_dirs_linked={both_dirs_linked}: repo .agents/skills/foo must survive home prune"
+        );
+        assert!(
+            repo.join(".claude/skills/foo/SKILL.md").exists(),
+            "both_dirs_linked={both_dirs_linked}: repo .claude/skills/foo must survive home prune"
+        );
+        assert_eq!(
+            run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        write_file(
+            &repo.join(".agents/manifest.toml"),
+            "schema = \"instep.manifest/v1\"\n",
+        )?;
+        assert_eq!(
+            run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(
+            fs::symlink_metadata(repo.join(".agents/skills/foo")).is_err(),
+            "both_dirs_linked={both_dirs_linked}: repo ledger row must cleanly remove repo skill later"
+        );
+        assert!(fs::symlink_metadata(repo.join(".claude/skills/foo")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_cross_scope_dual_undeclare_in_single_apply_removes_and_rolls_back() -> TestResult {
+    for same_source in [false, true] {
+        let tmp = TempDir::new()?;
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        fs::create_dir_all(home.join(".claude"))?;
+        write_file(
+            &home.join("hsrc/foo/SKILL.md"),
+            "---\nname: foo\ndescription: home\n---\n",
+        )?;
+        write_file(
+            &repo.join("rsrc/foo/SKILL.md"),
+            "---\nname: foo\ndescription: repo\n---\n",
+        )?;
+        let home_src = if same_source {
+            repo.join("rsrc").to_string_lossy().into_owned()
+        } else {
+            "${HOME}/hsrc".to_owned()
+        };
+        let profile = home.join(".config/instep/profile.toml");
+        write_file(
+            &profile,
+            &format!(
+                "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"h\"\nsource = {{ kind = \"local\", path = \"{home_src}\" }}\n"
+            ),
+        )?;
+        write_file(
+            &repo.join(".agents/manifest.toml"),
+            "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"r\"\nsource = { kind = \"local\", path = \"rsrc\" }\n",
+        )?;
+        assert_eq!(
+            run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_dir_all(home.join(".agents/skills"))?;
+        link(&repo.join(".agents/skills"), &home.join(".agents/skills"))?;
+        // Undeclare in BOTH manifests simultaneously and apply directly from the repo.
+        write_file(&profile, "schema = \"instep.manifest/v1\"\n")?;
+        write_file(
+            &repo.join(".agents/manifest.toml"),
+            "schema = \"instep.manifest/v1\"\n",
+        )?;
+        let rm = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+        assert_eq!(
+            rm.status.code(),
+            Some(0),
+            "same_source={same_source} dual undeclare failed: {}",
+            String::from_utf8_lossy(&rm.stderr)
+        );
+        let txid = serde_json::from_slice::<ApplyReport>(&rm.stdout)?
+            .txid
+            .ok_or("expected dual prune txid")?;
+        assert!(fs::symlink_metadata(repo.join(".agents/skills/foo")).is_err());
+        assert!(fs::symlink_metadata(repo.join(".claude/skills/foo")).is_err());
+        assert_eq!(
+            run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_instep_reconcile(&["rollback", &txid, "--json"], &home, &repo, &state)?
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(repo.join(".agents/skills/foo/SKILL.md").exists());
+        assert!(repo.join(".claude/skills/foo/SKILL.md").exists());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_post_apply_skill_dir_alias_preserves_and_migrates_ownership() -> TestResult {
+    // 1. Apply with `target = "${HOME}/x"`, then link `.agents/skills -> ~/x` and drop target.
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".agents"))?;
+    fs::create_dir_all(home.join("x"))?;
+    write_file(
+        &home.join("src1/foo/SKILL.md"),
+        "---\nname: foo\ndescription: v1\n---\n",
+    )?;
+    write_file(
+        &home.join("src2/foo/SKILL.md"),
+        "---\nname: foo\ndescription: v2\n---\n",
+    )?;
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src1\" }\ntarget = \"${HOME}/x\"\n",
+    )?;
+    assert_eq!(
+        run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    link(&home.join("x"), &home.join(".agents/skills"))?;
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src1\" }\n",
+    )?;
+    // Must not prune live link; Claude mirror symlink gets created pointing to ~/x/foo.
+    assert_eq!(
+        run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(home.join("x/foo/SKILL.md").exists());
+    assert!(home.join(".agents/skills/foo/SKILL.md").exists());
+    assert!(home.join(".claude/skills/foo/SKILL.md").exists());
+    assert_eq!(
+        run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 2. Source update after alias addition succeeds and rolls back cleanly.
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"s\"\nsource = { kind = \"local\", path = \"${HOME}/src2\" }\n",
+    )?;
+    let update = run_instep_reconcile(&["apply", "--json"], &home, &repo, &state)?;
+    assert_eq!(
+        update.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    let update_report: ApplyReport = serde_json::from_slice(&update.stdout)?;
+    let txid = update_report.txid.ok_or("expected update txid")?;
+    assert!(fs::read_to_string(home.join("x/foo/SKILL.md"))?.contains("description: v2"));
+    assert_eq!(
+        run_instep_reconcile(&["rollback", &txid, "--json"], &home, &repo, &state)?
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(fs::read_to_string(home.join("x/foo/SKILL.md"))?.contains("description: v1"));
+    Ok(())
+}

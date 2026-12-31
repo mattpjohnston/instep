@@ -98,6 +98,8 @@ pub enum PreImage {
     CodexSidecar,
     /// Target path was an unchanged seed-once file sourced from `src` with digest `sha256`.
     SeedOnceSource { src: String, sha256: String },
+    /// Target path was an unchanged Instep-rendered managed file backed by `<state_dir>/blobs/<sha256>`.
+    ManagedFile { sha256: String },
     /// Leaf MCP key did not exist prior to this operation.
     McpKeyAbsent {
         format: ConfigKeyFormat,
@@ -172,10 +174,17 @@ pub enum LedgerDelta {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous: Option<OwnedPath>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replaced_aliases: Vec<(String, OwnedPath)>,
         next: OwnedPath,
     },
     /// Remove an entry from `ledger.managed_paths`.
-    RemovePath { path: String, previous: OwnedPath },
+    RemovePath {
+        path: String,
+        previous: OwnedPath,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_aliases: Vec<(String, OwnedPath)>,
+    },
     /// Insert a key into `ledger.managed_keys[file]`.
     AddKey {
         file: String,
@@ -342,7 +351,13 @@ pub fn apply_plan(
         });
     }
 
-    let entries = prepare_op_records(&filtered.ops, &filtered.repo_scopes, &ledger, home)?;
+    let entries = prepare_op_records(
+        &filtered.ops,
+        &filtered.repo_scopes,
+        &ledger,
+        state_dir,
+        home,
+    )?;
     let sequence = next_tx_sequence(state_dir)?;
     let txid = generate_txid(sequence);
     let mut journal = TxJournal {
@@ -427,7 +442,7 @@ pub fn rollback_tx(state_dir: &Path, txid: &str, home: &Path) -> Result<Rollback
                 invert_ledger_delta(&mut ledger, &entry.ledger_delta);
             }
             RollbackAction::RevertDiskAndLedger => {
-                restore_pre_image(entry, home)?;
+                restore_pre_image(entry, state_dir, home)?;
                 invert_ledger_delta(&mut ledger, &entry.ledger_delta);
                 restored_paths.push(normalize_plan_path(entry.op.target_path()));
             }
@@ -479,7 +494,17 @@ fn execute_tx_from_progress(
         }
         save_tx_journal(state_dir, journal, home)?;
 
-        let post_state = match execute_single_op(&entry, ledger, home, hooks, &mut skipped) {
+        let remaining_remove_keys =
+            collect_remaining_remove_keys(journal.entries.get(idx..).unwrap_or(&[]));
+        let post_state = match execute_single_op(
+            &entry,
+            ledger,
+            &remaining_remove_keys,
+            state_dir,
+            home,
+            hooks,
+            &mut skipped,
+        ) {
             Ok(ps) => ps,
             Err(err) => {
                 if matches!(err, EditError::ConcurrentModification { .. })
@@ -546,26 +571,66 @@ fn execute_tx_from_progress(
     })
 }
 
+fn collect_remaining_remove_keys(entries: &[TxOpRecord]) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for entry in entries {
+        if let LedgerDelta::RemovePath {
+            path,
+            extra_aliases,
+            ..
+        } = &entry.ledger_delta
+        {
+            keys.insert(path.clone());
+            for (alias, _) in extra_aliases {
+                keys.insert(alias.clone());
+            }
+        }
+    }
+    keys
+}
+
 fn execute_single_op(
     entry: &TxOpRecord,
     ledger: &OwnershipLedger,
+    remaining_remove_keys: &BTreeSet<String>,
+    state_dir: &Path,
     home: &Path,
     hooks: &ApplyHooks,
     skipped: &mut Vec<PlanSkip>,
 ) -> Result<PostState, EditError> {
     match &entry.op {
         PlanOp::EnsureSymlink { dst, src, .. } => {
-            exec_ensure_symlink(dst, src, &entry.pre_image, ledger, home, skipped)
+            exec_ensure_symlink(dst, src, &entry.pre_image, ledger, state_dir, home, skipped)
         }
         PlanOp::SeedOnceFile { dst, src, .. } => {
             exec_seed_once(dst, src, &entry.ledger_delta, home)
         }
+        PlanOp::WriteManagedFile {
+            dst,
+            content,
+            content_sha256,
+            ..
+        } => exec_write_managed_file(
+            dst,
+            content,
+            content_sha256,
+            &entry.ledger_delta,
+            ledger,
+            state_dir,
+            home,
+        ),
         PlanOp::WriteCodexManualSidecar { dst, .. } => {
             exec_codex_sidecar(dst, &entry.ledger_delta, ledger, home)
         }
-        PlanOp::RemoveManagedPath { dst, .. } => {
-            exec_remove_managed_path(dst, &entry.ledger_delta, &entry.pre_image, home, skipped)
-        }
+        PlanOp::RemoveManagedPath { dst, .. } => exec_remove_managed_path(
+            dst,
+            entry,
+            ledger,
+            remaining_remove_keys,
+            state_dir,
+            home,
+            skipped,
+        ),
         _ => execute_config_op(entry, home, hooks, skipped),
     }
 }
@@ -673,6 +738,7 @@ fn exec_ensure_symlink(
     src: &str,
     pre_image: &PreImage,
     ledger: &OwnershipLedger,
+    state_dir: &Path,
     home: &Path,
     skipped: &mut Vec<PlanSkip>,
 ) -> Result<PostState, EditError> {
@@ -708,6 +774,15 @@ fn exec_ensure_symlink(
             dst: key,
             reason: "existing managed seed-once file has missing or changed source; preserved"
                 .to_owned(),
+        });
+        return Ok(PostState::NoOp);
+    }
+    if let PreImage::ManagedFile { sha256 } = pre_image
+        && !managed_blob_matches(state_dir, sha256)
+    {
+        skipped.push(PlanSkip {
+            dst: key,
+            reason: "existing managed file backup blob is missing or changed; preserved".to_owned(),
         });
         return Ok(PostState::NoOp);
     }
@@ -816,18 +891,110 @@ fn exec_codex_sidecar(
     })
 }
 
+fn exec_write_managed_file(
+    dst: &str,
+    content: &str,
+    content_sha256: &str,
+    ledger_delta: &LedgerDelta,
+    ledger: &OwnershipLedger,
+    state_dir: &Path,
+    home: &Path,
+) -> Result<PostState, EditError> {
+    let dst_path = Path::new(dst);
+    ensure_standard_write_target(dst_path, home)?;
+
+    let key = normalize_plan_path(dst);
+    let (next_bytes, next_sha) = if !content.is_empty() {
+        let bytes = content.as_bytes().to_vec();
+        let sha = sha256_hex(&bytes);
+        store_managed_blob(state_dir, &sha, &bytes, home)?;
+        (bytes, sha)
+    } else if !content_sha256.is_empty() {
+        let bytes = read_managed_blob(state_dir, content_sha256, home)?;
+        (bytes, content_sha256.to_owned())
+    } else {
+        return Err(EditError::InvalidOperation {
+            detail: format!("WAL managed-file entry for {dst} has neither content nor digest"),
+        });
+    };
+
+    let delta_prev = match ledger_delta {
+        LedgerDelta::SetPath { previous, .. } => previous.as_ref(),
+        _ => None,
+    };
+    let allowed_prev = ledger.managed_paths.get(&key).or(delta_prev);
+
+    match fs::symlink_metadata(dst_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(EditError::Io {
+                path: normalize_home_path(dst_path, home),
+                message: e.to_string(),
+            });
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let matches_owned_link = allowed_prev.is_some_and(|owned| {
+                owned.kind == OwnedKind::Symlink
+                    && symlink_matches_owned_target(dst_path, owned.target.as_deref())
+            });
+            if !matches_owned_link {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "destination exists as an unowned or user-retargeted symlink"
+                        .to_owned(),
+                });
+            }
+        }
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "destination exists as a directory".to_owned(),
+                });
+            }
+            let existing = fs::read(dst_path).map_err(|e| EditError::Io {
+                path: normalize_home_path(dst_path, home),
+                message: e.to_string(),
+            })?;
+            let existing_sha = sha256_hex(&existing);
+            if existing_sha == next_sha {
+                return Ok(PostState::FileHash { sha256: next_sha });
+            }
+            let matches_prev = allowed_prev.is_some_and(|owned| {
+                matches!(owned.kind, OwnedKind::ManagedFile | OwnedKind::SeedOnce)
+                    && owned.sha256.as_deref() == Some(existing_sha.as_str())
+            });
+            if !matches_prev {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "managed file was modified outside Instep".to_owned(),
+                });
+            }
+        }
+    }
+
+    atomic_write_bytes(dst_path, &next_bytes, home, false)?;
+    Ok(PostState::FileHash { sha256: next_sha })
+}
+
 fn exec_remove_managed_path(
     dst: &str,
-    delta: &LedgerDelta,
-    pre_image: &PreImage,
+    entry: &TxOpRecord,
+    ledger: &OwnershipLedger,
+    remaining_remove_keys: &BTreeSet<String>,
+    state_dir: &Path,
     home: &Path,
     skipped: &mut Vec<PlanSkip>,
 ) -> Result<PostState, EditError> {
+    let delta = &entry.ledger_delta;
+    let pre_image = &entry.pre_image;
     let path = Path::new(dst);
     ensure_standard_write_target(path, home)?;
 
     let LedgerDelta::RemovePath {
-        previous: owned, ..
+        previous: owned,
+        extra_aliases,
+        ..
     } = delta
     else {
         return Err(EditError::InvalidOperation {
@@ -853,76 +1020,132 @@ fn exec_remove_managed_path(
         }
     };
 
-    match owned.kind {
-        OwnedKind::Symlink => {
-            if meta.file_type().is_symlink() {
-                if symlink_matches_owned_target(path, owned.target.as_deref()) {
-                    fs::remove_file(path).map_err(|e| EditError::Io {
-                        path: normalize_home_path(path, home),
-                        message: e.to_string(),
-                    })?;
-                    return Ok(PostState::Missing);
-                }
+    let other_scope_survives = lookup_all_owned_aliases(ledger, path, &key)
+        .iter()
+        .any(|(k, alias)| alias.repo_root != owned.repo_root && !remaining_remove_keys.contains(k));
+    if other_scope_survives {
+        skipped.push(PlanSkip {
+            dst: key,
+            reason: "physical path is still owned by another repository/host scope; preserved link and dropped stale ownership".to_owned(),
+        });
+        return Ok(PostState::NoOp);
+    }
+
+    if meta.file_type().is_symlink() {
+        let matches_symlink = (owned.kind == OwnedKind::Symlink
+            && symlink_matches_owned_target(path, owned.target.as_deref()))
+            || extra_aliases.iter().any(|(_, alias)| {
+                alias.kind == OwnedKind::Symlink
+                    && symlink_matches_owned_target(path, alias.target.as_deref())
+            });
+        if matches!(pre_image, PreImage::NoOp) {
+            if !matches_symlink {
                 skipped.push(PlanSkip {
                     dst: key,
                     reason: "managed symlink was retargeted by user; preserved user symlink"
                         .to_owned(),
                 });
-            } else {
-                skipped.push(PlanSkip {
-                    dst: key,
-                    reason: "managed symlink was replaced with a regular file; preserved user file"
-                        .to_owned(),
-                });
             }
+            return Ok(PostState::NoOp);
+        }
+        if matches_symlink {
+            fs::remove_file(path).map_err(|e| EditError::Io {
+                path: normalize_home_path(path, home),
+                message: e.to_string(),
+            })?;
+            return Ok(PostState::Missing);
+        }
+        skipped.push(PlanSkip {
+            dst: key,
+            reason: "managed symlink was retargeted by user; preserved user symlink".to_owned(),
+        });
+        return Ok(PostState::NoOp);
+    }
+
+    match owned.kind {
+        OwnedKind::Symlink => {
+            if let Some((_, file_alias)) = extra_aliases
+                .iter()
+                .find(|(_, alias)| alias.kind != OwnedKind::Symlink)
+            {
+                return remove_owned_regular_file(
+                    path, &meta, file_alias, pre_image, state_dir, home, skipped,
+                );
+            }
+            skipped.push(PlanSkip {
+                dst: key,
+                reason: "managed symlink was replaced with a regular file; preserved user file"
+                    .to_owned(),
+            });
             Ok(PostState::NoOp)
         }
-        OwnedKind::SeedOnce | OwnedKind::CodexSidecar => {
-            if meta.is_file() && !meta.file_type().is_symlink() {
-                let bytes = fs::read(path).map_err(|e| EditError::Io {
-                    path: normalize_home_path(path, home),
-                    message: e.to_string(),
-                })?;
-                if owned.sha256.as_deref() == Some(sha256_hex(&bytes).as_str()) {
-                    if matches!(pre_image, PreImage::NoOp) {
-                        skipped.push(PlanSkip {
-                            dst: key,
-                            reason: "managed file has no restorable non-secret source; preserved"
-                                .to_owned(),
-                        });
-                        return Ok(PostState::NoOp);
-                    }
-                    if let PreImage::SeedOnceSource { src, sha256 } = pre_image
-                        && !seed_source_matches_sha256(Path::new(src), sha256, home)
-                    {
-                        skipped.push(PlanSkip {
-                            dst: key,
-                            reason:
-                                "seed-once source file is missing or changed; preserved managed file"
-                                    .to_owned(),
-                        });
-                        return Ok(PostState::NoOp);
-                    }
-                    fs::remove_file(path).map_err(|e| EditError::Io {
-                        path: normalize_home_path(path, home),
-                        message: e.to_string(),
-                    })?;
-                    return Ok(PostState::Missing);
-                }
-                skipped.push(PlanSkip {
-                    dst: key,
-                    reason: "managed file was modified by user; preserved hand-edited file"
-                        .to_owned(),
-                });
-            } else {
-                skipped.push(PlanSkip {
-                    dst: key,
-                    reason: "managed file type changed on disk; preserved".to_owned(),
-                });
-            }
-            Ok(PostState::NoOp)
+        OwnedKind::SeedOnce | OwnedKind::CodexSidecar | OwnedKind::ManagedFile => {
+            remove_owned_regular_file(path, &meta, owned, pre_image, state_dir, home, skipped)
         }
     }
+}
+
+fn remove_owned_regular_file(
+    path: &Path,
+    meta: &fs::Metadata,
+    owned: &OwnedPath,
+    pre_image: &PreImage,
+    state_dir: &Path,
+    home: &Path,
+    skipped: &mut Vec<PlanSkip>,
+) -> Result<PostState, EditError> {
+    let key = normalize_plan_path(&path_to_posix(path));
+    if meta.is_file() && !meta.file_type().is_symlink() {
+        let bytes = fs::read(path).map_err(|e| EditError::Io {
+            path: normalize_home_path(path, home),
+            message: e.to_string(),
+        })?;
+        if owned.sha256.as_deref() == Some(sha256_hex(&bytes).as_str()) {
+            if matches!(pre_image, PreImage::NoOp) {
+                skipped.push(PlanSkip {
+                    dst: key,
+                    reason: "managed file has no restorable non-secret source; preserved"
+                        .to_owned(),
+                });
+                return Ok(PostState::NoOp);
+            }
+            if let PreImage::SeedOnceSource { src, sha256 } = pre_image
+                && !seed_source_matches_sha256(Path::new(src), sha256, home)
+            {
+                skipped.push(PlanSkip {
+                    dst: key,
+                    reason: "seed-once source file is missing or changed; preserved managed file"
+                        .to_owned(),
+                });
+                return Ok(PostState::NoOp);
+            }
+            if let PreImage::ManagedFile { sha256 } = pre_image
+                && !managed_blob_matches(state_dir, sha256)
+            {
+                skipped.push(PlanSkip {
+                    dst: key,
+                    reason: "managed file backup blob is missing or changed; preserved file"
+                        .to_owned(),
+                });
+                return Ok(PostState::NoOp);
+            }
+            fs::remove_file(path).map_err(|e| EditError::Io {
+                path: normalize_home_path(path, home),
+                message: e.to_string(),
+            })?;
+            return Ok(PostState::Missing);
+        }
+        skipped.push(PlanSkip {
+            dst: key,
+            reason: "managed file was modified by user; preserved hand-edited file".to_owned(),
+        });
+    } else {
+        skipped.push(PlanSkip {
+            dst: key,
+            reason: "managed file type changed on disk; preserved".to_owned(),
+        });
+    }
+    Ok(PostState::NoOp)
 }
 
 fn ensure_config_pre_image_still_matches(
@@ -1477,15 +1700,267 @@ fn write_json_slice(
 // Preflight validation and secret-free WAL preparation
 // ---------------------------------------------------------------------------
 
+fn find_deepest_existing_ancestor(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if fs::symlink_metadata(cur).is_ok() {
+            tail.reverse();
+            return Some((cur.to_path_buf(), tail));
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+fn ensure_resolved_parent_repo_confined(
+    dst_path: &Path,
+    resolved_parent: &Path,
+    repo_scope: Option<&str>,
+    home: &Path,
+) -> Result<(), EditError> {
+    let Some(repo_root) = repo_scope else {
+        return Ok(());
+    };
+    let canon_repo = fs::canonicalize(repo_root).map_err(|e| EditError::Io {
+        path: normalize_home_path(Path::new(repo_root), home),
+        message: e.to_string(),
+    })?;
+    let Some((ancestor, tail)) = find_deepest_existing_ancestor(resolved_parent) else {
+        return Ok(());
+    };
+    let mut canon_full = fs::canonicalize(&ancestor).map_err(|e| EditError::Io {
+        path: normalize_home_path(&ancestor, home),
+        message: e.to_string(),
+    })?;
+    for seg in tail {
+        canon_full.push(seg);
+    }
+    let norm_full = PathBuf::from(normalize_plan_path(&path_to_posix(&canon_full)));
+    if !norm_full.starts_with(&canon_repo) {
+        return Err(EditError::Conflict {
+            path: normalize_home_path(dst_path, home),
+            reason:
+                "repo-scoped destination resolves outside repository root via symlinked ancestor"
+                    .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn expand_dangling_symlink_ancestor(
+    ancestor: &Path,
+    tail: Vec<std::ffi::OsString>,
+    home: &Path,
+) -> Result<PathBuf, EditError> {
+    let raw_target = fs::read_link(ancestor).map_err(|err| EditError::Io {
+        path: normalize_home_path(ancestor, home),
+        message: err.to_string(),
+    })?;
+    let expanded = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        let base = ancestor
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .or_else(|| ancestor.parent().map(Path::to_path_buf));
+        if let Some(b) = base {
+            b.join(raw_target)
+        } else {
+            raw_target
+        }
+    };
+    let mut next = PathBuf::from(normalize_plan_path(&path_to_posix(&expanded)));
+    for seg in tail {
+        next.push(seg);
+    }
+    ensure_standard_write_target(&next, home)?;
+    Ok(next)
+}
+
+fn resolve_writable_parent_dir(
+    dst_path: &Path,
+    repo_scope: Option<&str>,
+    home: &Path,
+) -> Result<PathBuf, EditError> {
+    let mut cur = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
+    for _ in 0..16 {
+        ensure_standard_write_target(&cur, home)?;
+        let Some((ancestor, tail)) = find_deepest_existing_ancestor(&cur) else {
+            break;
+        };
+        let meta = fs::symlink_metadata(&ancestor).map_err(|e| EditError::Io {
+            path: normalize_home_path(&ancestor, home),
+            message: e.to_string(),
+        })?;
+        if meta.file_type().is_symlink() {
+            match fs::metadata(&ancestor) {
+                Ok(target_meta) if target_meta.is_dir() => break,
+                Ok(_) => {
+                    return Err(EditError::Conflict {
+                        path: normalize_home_path(dst_path, home),
+                        reason: format!(
+                            "parent directory symlink {} points to a non-directory",
+                            normalize_home_path(&ancestor, home)
+                        ),
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    cur = expand_dangling_symlink_ancestor(&ancestor, tail, home)?;
+                }
+                Err(e) => {
+                    return Err(EditError::Conflict {
+                        path: normalize_home_path(dst_path, home),
+                        reason: format!(
+                            "parent directory symlink {} cannot be resolved: {e}",
+                            normalize_home_path(&ancestor, home)
+                        ),
+                    });
+                }
+            }
+        } else if !meta.is_dir() {
+            return Err(EditError::Conflict {
+                path: normalize_home_path(dst_path, home),
+                reason: format!(
+                    "parent path {} is not a directory",
+                    normalize_home_path(&ancestor, home)
+                ),
+            });
+        } else {
+            break;
+        }
+    }
+
+    if let Some((ancestor, _)) = find_deepest_existing_ancestor(&cur)
+        && fs::symlink_metadata(&ancestor).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::metadata(&ancestor).is_err()
+    {
+        return Err(EditError::Conflict {
+            path: normalize_home_path(dst_path, home),
+            reason: format!(
+                "parent directory symlink loop at {}",
+                normalize_home_path(&ancestor, home)
+            ),
+        });
+    }
+
+    ensure_standard_write_target(&cur, home)?;
+    ensure_resolved_parent_repo_confined(dst_path, &cur, repo_scope, home)?;
+    Ok(cur)
+}
+
+fn ensure_repo_scope_confined(
+    dst_path: &Path,
+    repo_scope: Option<&str>,
+    home: &Path,
+) -> Result<(), EditError> {
+    let _ = resolve_writable_parent_dir(dst_path, repo_scope, home)?;
+    Ok(())
+}
+
+fn validate_no_physical_collisions(ops: &[PlanOp], home: &Path) -> Result<(), EditError> {
+    let mut seen_writes: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_removes: BTreeMap<String, String> = BTreeMap::new();
+    for op in ops {
+        let (dst, is_remove) = match op {
+            PlanOp::EnsureSymlink { dst, src, .. } => {
+                let phys_dst = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(
+                    Path::new(dst),
+                )));
+                let phys_src = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(
+                    Path::new(src),
+                )));
+                if phys_dst == phys_src {
+                    return Err(EditError::Conflict {
+                        path: normalize_home_path(Path::new(dst), home),
+                        reason: "refused to create self-referential symlink".to_owned(),
+                    });
+                }
+                (dst.as_str(), false)
+            }
+            PlanOp::SeedOnceFile { dst, .. }
+            | PlanOp::WriteManagedFile { dst, .. }
+            | PlanOp::WriteCodexManualSidecar { dst, .. } => (dst.as_str(), false),
+            PlanOp::RemoveManagedPath { dst, .. } => (dst.as_str(), true),
+            _ => continue,
+        };
+        let phys_dst = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(
+            Path::new(dst),
+        )));
+        if let Some(prev) = seen_writes.get(&phys_dst) {
+            return Err(EditError::Conflict {
+                path: normalize_home_path(Path::new(dst), home),
+                reason: format!(
+                    "multiple operations in one plan target the same physical path (conflicts with {})",
+                    normalize_home_path(Path::new(prev), home)
+                ),
+            });
+        }
+        if is_remove {
+            seen_removes
+                .entry(phys_dst)
+                .or_insert_with(|| dst.to_owned());
+        } else {
+            if let Some(prev) = seen_removes.get(&phys_dst) {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(Path::new(dst), home),
+                    reason: format!(
+                        "multiple operations in one plan target the same physical path (conflicts with {})",
+                        normalize_home_path(Path::new(prev), home)
+                    ),
+                });
+            }
+            seen_writes.insert(phys_dst, dst.to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn collect_planned_remove_keys(ops: &[PlanOp], ledger: &OwnershipLedger) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for op in ops {
+        if let PlanOp::RemoveManagedPath { dst, .. } = op {
+            let key = normalize_plan_path(dst);
+            if let Some(owned) = ledger.managed_paths.get(&key) {
+                keys.insert(key.clone());
+                for (alias_k, alias_owned) in lookup_all_owned_aliases(ledger, Path::new(dst), &key)
+                {
+                    if alias_owned.repo_root == owned.repo_root {
+                        keys.insert(alias_k);
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
 fn prepare_op_records(
     ops: &[PlanOp],
     repo_scopes: &BTreeMap<String, String>,
     ledger: &OwnershipLedger,
+    state_dir: &Path,
     home: &Path,
 ) -> Result<Vec<TxOpRecord>, EditError> {
+    validate_no_physical_collisions(ops, home)?;
+    let planned_remove_keys = collect_planned_remove_keys(ops, ledger);
+    let mut claimed_physical_removals = BTreeSet::new();
     let mut records = Vec::with_capacity(ops.len());
     for op in ops {
-        records.push(prepare_single_op(op, repo_scopes, ledger, home)?);
+        records.push(prepare_single_op(
+            op,
+            repo_scopes,
+            ledger,
+            &planned_remove_keys,
+            &mut claimed_physical_removals,
+            state_dir,
+            home,
+        )?);
     }
     Ok(records)
 }
@@ -1494,19 +1969,49 @@ fn prepare_single_op(
     op: &PlanOp,
     repo_scopes: &BTreeMap<String, String>,
     ledger: &OwnershipLedger,
+    planned_remove_keys: &BTreeSet<String>,
+    claimed_physical_removals: &mut BTreeSet<String>,
+    state_dir: &Path,
     home: &Path,
 ) -> Result<TxOpRecord, EditError> {
     match op {
         PlanOp::EnsureSymlink { dst, src, .. } => {
-            prepare_ensure_symlink(op, dst, src, repo_scopes, ledger, home)
+            prepare_ensure_symlink(op, dst, src, repo_scopes, ledger, state_dir, home)
         }
         PlanOp::SeedOnceFile { dst, src, .. } => {
             prepare_seed_once(op, dst, src, repo_scopes, ledger, home)
         }
+        PlanOp::WriteManagedFile {
+            dst,
+            content,
+            content_sha256,
+            harness,
+            reason,
+        } => prepare_write_managed_file(
+            &ManagedFileOpMeta {
+                dst,
+                content,
+                content_sha256,
+                harness: *harness,
+                reason,
+            },
+            repo_scopes,
+            ledger,
+            state_dir,
+            home,
+        ),
         PlanOp::WriteCodexManualSidecar { dst, .. } => {
             prepare_codex_sidecar(op, dst, repo_scopes, ledger, home)
         }
-        PlanOp::RemoveManagedPath { dst, .. } => prepare_remove_managed_path(op, dst, ledger, home),
+        PlanOp::RemoveManagedPath { dst, .. } => prepare_remove_managed_path(
+            op,
+            dst,
+            ledger,
+            planned_remove_keys,
+            claimed_physical_removals,
+            state_dir,
+            home,
+        ),
         PlanOp::TomlSetCompat { file, flag, .. } => {
             prepare_compat_set(op, file, flag, repo_scopes, ledger, home)
         }
@@ -1624,6 +2129,7 @@ fn prepare_ensure_symlink(
     src: &str,
     repo_scopes: &BTreeMap<String, String>,
     ledger: &OwnershipLedger,
+    state_dir: &Path,
     home: &Path,
 ) -> Result<TxOpRecord, EditError> {
     let dst_path = Path::new(dst);
@@ -1633,7 +2139,10 @@ fn prepare_ensure_symlink(
 
     let key = normalize_plan_path(dst);
     let next_scope = repo_scopes.get(&key).cloned();
-    if let Some(existing_owned) = ledger.managed_paths.get(&key)
+    ensure_repo_scope_confined(dst_path, next_scope.as_deref(), home)?;
+    let exact_owned = ledger.managed_paths.get(&key);
+    let alias_owned = lookup_all_owned_aliases(ledger, dst_path, &key);
+    if let Some(existing_owned) = exact_owned
         && existing_owned.repo_root != next_scope
     {
         return Err(EditError::Conflict {
@@ -1642,16 +2151,60 @@ fn prepare_ensure_symlink(
                 .to_owned(),
         });
     }
-    check_symlink_conflict(dst_path, src_path, &key, ledger, home)?;
-
-    let pre_image = match fs::symlink_metadata(dst_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => PreImage::Missing,
-        Err(e) => {
-            return Err(EditError::Io {
+    for (_, existing_owned) in &alias_owned {
+        if existing_owned.repo_root != next_scope {
+            return Err(EditError::Conflict {
                 path: normalize_home_path(dst_path, home),
-                message: e.to_string(),
+                reason: "managed path is owned by a different repository/host scope; refusing cross-scope takeover"
+                    .to_owned(),
             });
         }
+    }
+    check_symlink_conflict(dst_path, src_path, &key, ledger, home)?;
+
+    let pre_image = classify_symlink_pre_image(dst_path, &key, ledger, state_dir, home)?;
+    if matches!(pre_image, PreImage::NoOp) {
+        return Ok(TxOpRecord {
+            op: op.clone(),
+            state: OpExecState::Pending,
+            pre_image: PreImage::NoOp,
+            ledger_delta: LedgerDelta::NoOp,
+            post_state: None,
+        });
+    }
+
+    Ok(TxOpRecord {
+        op: op.clone(),
+        state: OpExecState::Pending,
+        pre_image,
+        ledger_delta: LedgerDelta::SetPath {
+            path: key.clone(),
+            previous: exact_owned.cloned(),
+            replaced_aliases: alias_owned,
+            next: OwnedPath {
+                kind: OwnedKind::Symlink,
+                target: Some(normalize_plan_path(src)),
+                sha256: None,
+                repo_root: repo_scopes.get(&key).cloned(),
+            },
+        },
+        post_state: None,
+    })
+}
+
+fn classify_symlink_pre_image(
+    dst_path: &Path,
+    key: &str,
+    ledger: &OwnershipLedger,
+    state_dir: &Path,
+    home: &Path,
+) -> Result<PreImage, EditError> {
+    match fs::symlink_metadata(dst_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(PreImage::Missing),
+        Err(e) => Err(EditError::Io {
+            path: normalize_home_path(dst_path, home),
+            message: e.to_string(),
+        }),
         Ok(meta) if meta.file_type().is_symlink() => {
             let old_raw = fs::read_link(dst_path).map_err(|e| EditError::Io {
                 path: normalize_home_path(dst_path, home),
@@ -1665,12 +2218,12 @@ fn prepare_ensure_symlink(
                     .map_or(old_raw.clone(), |p| p.join(&old_raw))
             };
             ensure_safe_source_path(&resolved_old, home)?;
-            PreImage::Symlink {
+            Ok(PreImage::Symlink {
                 target: normalize_plan_path(&path_to_posix(&resolved_old)),
-            }
+            })
         }
         Ok(_) => {
-            let Some(owned) = ledger.managed_paths.get(&key) else {
+            let Some((_, owned)) = lookup_owned_path(ledger, dst_path, key) else {
                 return Err(EditError::Conflict {
                     path: normalize_home_path(dst_path, home),
                     reason: "refused to overwrite unowned regular file with symlink".to_owned(),
@@ -1679,48 +2232,38 @@ fn prepare_ensure_symlink(
             match (owned.kind, owned.target.as_deref(), owned.sha256.as_deref()) {
                 (OwnedKind::SeedOnce, Some(seed_src), Some(sha)) => {
                     if seed_source_matches_sha256(Path::new(seed_src), sha, home) {
-                        PreImage::SeedOnceSource {
+                        Ok(PreImage::SeedOnceSource {
                             src: normalize_plan_path(seed_src),
                             sha256: sha.to_owned(),
-                        }
+                        })
                     } else {
-                        return Ok(TxOpRecord {
-                            op: op.clone(),
-                            state: OpExecState::Pending,
-                            pre_image: PreImage::NoOp,
-                            ledger_delta: LedgerDelta::NoOp,
-                            post_state: None,
-                        });
+                        Ok(PreImage::NoOp)
                     }
                 }
-                _ => {
-                    return Err(EditError::Conflict {
+                (OwnedKind::ManagedFile, _, Some(sha)) => {
+                    let existing = fs::read(dst_path).map_err(|e| EditError::Io {
                         path: normalize_home_path(dst_path, home),
-                        reason:
-                            "existing managed file cannot be replaced without a restorable source"
-                                .to_owned(),
-                    });
+                        message: e.to_string(),
+                    })?;
+                    if sha256_hex(&existing) != sha {
+                        return Err(EditError::Conflict {
+                            path: normalize_home_path(dst_path, home),
+                            reason: "managed file was modified outside Instep".to_owned(),
+                        });
+                    }
+                    store_managed_blob(state_dir, sha, &existing, home)?;
+                    Ok(PreImage::ManagedFile {
+                        sha256: sha.to_owned(),
+                    })
                 }
+                _ => Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "existing managed file cannot be replaced without a restorable source"
+                        .to_owned(),
+                }),
             }
         }
-    };
-
-    Ok(TxOpRecord {
-        op: op.clone(),
-        state: OpExecState::Pending,
-        pre_image,
-        ledger_delta: LedgerDelta::SetPath {
-            path: key.clone(),
-            previous: ledger.managed_paths.get(&key).cloned(),
-            next: OwnedPath {
-                kind: OwnedKind::Symlink,
-                target: Some(normalize_plan_path(src)),
-                sha256: None,
-                repo_root: repo_scopes.get(&key).cloned(),
-            },
-        },
-        post_state: None,
-    })
+    }
 }
 
 fn prepare_seed_once(
@@ -1747,6 +2290,7 @@ fn prepare_seed_once(
     let expected_sha = sha256_hex(&bytes);
     let key = normalize_plan_path(dst);
     let next_scope = repo_scopes.get(&key).cloned();
+    ensure_repo_scope_confined(dst_path, next_scope.as_deref(), home)?;
     if let Some(existing_owned) = ledger.managed_paths.get(&key)
         && existing_owned.repo_root != next_scope
     {
@@ -1764,6 +2308,7 @@ fn prepare_seed_once(
         ledger_delta: LedgerDelta::SetPath {
             path: key.clone(),
             previous: ledger.managed_paths.get(&key).cloned(),
+            replaced_aliases: Vec::new(),
             next: OwnedPath {
                 kind: OwnedKind::SeedOnce,
                 target: Some(normalize_plan_path(src)),
@@ -1787,6 +2332,7 @@ fn prepare_codex_sidecar(
 
     let key = normalize_plan_path(dst);
     let next_scope = repo_scopes.get(&key).cloned();
+    ensure_repo_scope_confined(dst_path, next_scope.as_deref(), home)?;
     if let Some(existing_owned) = ledger.managed_paths.get(&key)
         && existing_owned.repo_root != next_scope
     {
@@ -1843,6 +2389,7 @@ fn prepare_codex_sidecar(
         ledger_delta: LedgerDelta::SetPath {
             path: key.clone(),
             previous: ledger.managed_paths.get(&key).cloned(),
+            replaced_aliases: Vec::new(),
             next: OwnedPath {
                 kind: OwnedKind::CodexSidecar,
                 target: None,
@@ -1854,10 +2401,171 @@ fn prepare_codex_sidecar(
     })
 }
 
+struct ManagedFileOpMeta<'a> {
+    dst: &'a str,
+    content: &'a str,
+    content_sha256: &'a str,
+    harness: Option<instep_core::HarnessId>,
+    reason: &'a str,
+}
+
+fn prepare_write_managed_file(
+    meta_op: &ManagedFileOpMeta<'_>,
+    repo_scopes: &BTreeMap<String, String>,
+    ledger: &OwnershipLedger,
+    state_dir: &Path,
+    home: &Path,
+) -> Result<TxOpRecord, EditError> {
+    let dst = meta_op.dst;
+    let dst_path = Path::new(dst);
+    ensure_standard_write_target(dst_path, home)?;
+
+    let key = normalize_plan_path(dst);
+    let next_scope = repo_scopes.get(&key).cloned();
+    ensure_repo_scope_confined(dst_path, next_scope.as_deref(), home)?;
+    if let Some(existing_owned) = ledger.managed_paths.get(&key)
+        && existing_owned.repo_root != next_scope
+    {
+        return Err(EditError::Conflict {
+            path: normalize_home_path(dst_path, home),
+            reason: "managed path is owned by a different repository/host scope; refusing cross-scope takeover"
+                .to_owned(),
+        });
+    }
+
+    let next_sha = if !meta_op.content.is_empty() {
+        let sha = sha256_hex(meta_op.content.as_bytes());
+        store_managed_blob(state_dir, &sha, meta_op.content.as_bytes(), home)?;
+        sha
+    } else if !meta_op.content_sha256.is_empty()
+        && managed_blob_matches(state_dir, meta_op.content_sha256)
+    {
+        meta_op.content_sha256.to_owned()
+    } else {
+        return Err(EditError::InvalidOperation {
+            detail: format!("managed file op for {dst} has missing content and backup blob"),
+        });
+    };
+
+    let pre_image = classify_write_managed_pre_image(dst_path, &key, ledger, state_dir, home)?;
+
+    // Journal only the content SHA-256 digest in tx/*.json (never raw file contents).
+    let redacted_op = PlanOp::WriteManagedFile {
+        dst: dst.to_owned(),
+        content: String::new(),
+        content_sha256: next_sha.clone(),
+        harness: meta_op.harness,
+        reason: meta_op.reason.to_owned(),
+    };
+
+    Ok(TxOpRecord {
+        op: redacted_op,
+        state: OpExecState::Pending,
+        pre_image,
+        ledger_delta: LedgerDelta::SetPath {
+            path: key.clone(),
+            previous: ledger.managed_paths.get(&key).cloned(),
+            replaced_aliases: Vec::new(),
+            next: OwnedPath {
+                kind: OwnedKind::ManagedFile,
+                target: None,
+                sha256: Some(next_sha),
+                repo_root: next_scope,
+            },
+        },
+        post_state: None,
+    })
+}
+
+fn classify_write_managed_pre_image(
+    dst_path: &Path,
+    key: &str,
+    ledger: &OwnershipLedger,
+    state_dir: &Path,
+    home: &Path,
+) -> Result<PreImage, EditError> {
+    match fs::symlink_metadata(dst_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(PreImage::Missing),
+        Err(e) => Err(EditError::Io {
+            path: normalize_home_path(dst_path, home),
+            message: e.to_string(),
+        }),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let Some(owned) = ledger.managed_paths.get(key) else {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "unowned symlink exists at managed destination".to_owned(),
+                });
+            };
+            if owned.kind != OwnedKind::Symlink
+                || !symlink_matches_owned_target(dst_path, owned.target.as_deref())
+            {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "symlink at managed destination was retargeted outside Instep"
+                        .to_owned(),
+                });
+            }
+            let target = owned.target.as_deref().ok_or_else(|| EditError::Conflict {
+                path: normalize_home_path(dst_path, home),
+                reason: "managed symlink has no recorded target".to_owned(),
+            })?;
+            ensure_safe_source_path(Path::new(target), home)?;
+            Ok(PreImage::Symlink {
+                target: normalize_plan_path(target),
+            })
+        }
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "destination exists as a directory".to_owned(),
+                });
+            }
+            let Some(owned) = ledger.managed_paths.get(key) else {
+                return Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "unowned file already exists at managed destination".to_owned(),
+                });
+            };
+            let existing = fs::read(dst_path).map_err(|e| EditError::Io {
+                path: normalize_home_path(dst_path, home),
+                message: e.to_string(),
+            })?;
+            let existing_sha = sha256_hex(&existing);
+            if owned.kind == OwnedKind::ManagedFile
+                && owned.sha256.as_deref() == Some(existing_sha.as_str())
+            {
+                store_managed_blob(state_dir, &existing_sha, &existing, home)?;
+                Ok(PreImage::ManagedFile {
+                    sha256: existing_sha,
+                })
+            } else if owned.kind == OwnedKind::SeedOnce
+                && owned.sha256.as_deref() == Some(existing_sha.as_str())
+                && let Some(seed_src) = owned.target.as_deref()
+                && seed_source_matches_sha256(Path::new(seed_src), &existing_sha, home)
+            {
+                Ok(PreImage::SeedOnceSource {
+                    src: normalize_plan_path(seed_src),
+                    sha256: existing_sha,
+                })
+            } else {
+                Err(EditError::Conflict {
+                    path: normalize_home_path(dst_path, home),
+                    reason: "managed file was modified outside Instep".to_owned(),
+                })
+            }
+        }
+    }
+}
+
 fn prepare_remove_managed_path(
     op: &PlanOp,
     dst: &str,
     ledger: &OwnershipLedger,
+    planned_remove_keys: &BTreeSet<String>,
+    claimed_physical_removals: &mut BTreeSet<String>,
+    state_dir: &Path,
     home: &Path,
 ) -> Result<TxOpRecord, EditError> {
     let dst_path = Path::new(dst);
@@ -1869,8 +2577,34 @@ fn prepare_remove_managed_path(
             path: normalize_home_path(dst_path, home),
         });
     };
+    let all_aliases = lookup_all_owned_aliases(ledger, dst_path, &key);
+    let other_scope_survives = all_aliases.iter().any(|(alias_k, alias_owned)| {
+        alias_owned.repo_root != owned.repo_root && !planned_remove_keys.contains(alias_k)
+    });
+    let extra_aliases: Vec<(String, OwnedPath)> = all_aliases
+        .into_iter()
+        .filter(|(_, alias_owned)| alias_owned.repo_root == owned.repo_root)
+        .collect();
 
-    let pre_image = classify_remove_path_pre_image(dst_path, &owned, home)?;
+    let phys_dst = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(dst_path)));
+    let already_claimed = claimed_physical_removals.contains(&phys_dst);
+    let mut pre_image = if other_scope_survives || already_claimed {
+        PreImage::NoOp
+    } else {
+        classify_remove_path_pre_image(dst_path, &owned, state_dir, home)?
+    };
+    if !other_scope_survives && !already_claimed && matches!(pre_image, PreImage::NoOp) {
+        for (_, alias_owned) in &extra_aliases {
+            let candidate = classify_remove_path_pre_image(dst_path, alias_owned, state_dir, home)?;
+            if !matches!(candidate, PreImage::NoOp) {
+                pre_image = candidate;
+                break;
+            }
+        }
+    }
+    if !matches!(pre_image, PreImage::NoOp) {
+        claimed_physical_removals.insert(phys_dst);
+    }
     Ok(TxOpRecord {
         op: op.clone(),
         state: OpExecState::Pending,
@@ -1878,6 +2612,7 @@ fn prepare_remove_managed_path(
         ledger_delta: LedgerDelta::RemovePath {
             path: key,
             previous: owned,
+            extra_aliases,
         },
         post_state: None,
     })
@@ -1886,6 +2621,7 @@ fn prepare_remove_managed_path(
 fn classify_remove_path_pre_image(
     dst_path: &Path,
     owned: &OwnedPath,
+    state_dir: &Path,
     home: &Path,
 ) -> Result<PreImage, EditError> {
     let meta = match fs::symlink_metadata(dst_path) {
@@ -1942,6 +2678,20 @@ fn classify_remove_path_pre_image(
                         src: normalize_plan_path(seed_src),
                         sha256: digest,
                     });
+                }
+            }
+            Ok(PreImage::NoOp)
+        }
+        OwnedKind::ManagedFile => {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                let bytes = fs::read(dst_path).map_err(|e| EditError::Io {
+                    path: normalize_home_path(dst_path, home),
+                    message: e.to_string(),
+                })?;
+                let digest = sha256_hex(&bytes);
+                if owned.sha256.as_deref() == Some(digest.as_str()) {
+                    store_managed_blob(state_dir, &digest, &bytes, home)?;
+                    return Ok(PreImage::ManagedFile { sha256: digest });
                 }
             }
             Ok(PreImage::NoOp)
@@ -2275,6 +3025,45 @@ fn read_source_bytes(src_path: &Path, home: &Path) -> Result<Vec<u8>, EditError>
     })
 }
 
+fn lookup_all_owned_aliases(
+    ledger: &OwnershipLedger,
+    dst_path: &Path,
+    ledger_key: &str,
+) -> Vec<(String, OwnedPath)> {
+    let phys_dst = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(dst_path)));
+    let mut aliases = Vec::new();
+    for (k, owned) in &ledger.managed_paths {
+        if k == ledger_key {
+            continue;
+        }
+        let phys_k =
+            normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(Path::new(k))));
+        if phys_k == phys_dst {
+            aliases.push((k.clone(), owned.clone()));
+        }
+    }
+    aliases
+}
+
+fn lookup_owned_path<'a>(
+    ledger: &'a OwnershipLedger,
+    dst_path: &Path,
+    ledger_key: &str,
+) -> Option<(&'a str, &'a OwnedPath)> {
+    if let Some((k, owned)) = ledger.managed_paths.get_key_value(ledger_key) {
+        return Some((k.as_str(), owned));
+    }
+    let phys_dst = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(dst_path)));
+    for (k, owned) in &ledger.managed_paths {
+        let phys_k =
+            normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(Path::new(k))));
+        if phys_k == phys_dst {
+            return Some((k.as_str(), owned));
+        }
+    }
+    None
+}
+
 fn check_symlink_conflict(
     dst_path: &Path,
     src_path: &Path,
@@ -2298,11 +3087,18 @@ fn check_symlink_conflict(
             return Ok(());
         }
         let is_broken = fs::metadata(dst_path).is_err();
-        let matches_owned = ledger.managed_paths.get(ledger_key).is_some_and(|owned| {
+        let exact_matches = ledger.managed_paths.get(ledger_key).is_some_and(|owned| {
             owned.kind == OwnedKind::Symlink
                 && symlink_matches_owned_target(dst_path, owned.target.as_deref())
         });
-        if is_broken || matches_owned {
+        let alias_matches = !exact_matches
+            && lookup_all_owned_aliases(ledger, dst_path, ledger_key)
+                .iter()
+                .any(|(_, owned)| {
+                    owned.kind == OwnedKind::Symlink
+                        && symlink_matches_owned_target(dst_path, owned.target.as_deref())
+                });
+        if is_broken || exact_matches || alias_matches {
             return Ok(());
         }
         return Err(EditError::Conflict {
@@ -2313,19 +3109,43 @@ fn check_symlink_conflict(
     }
 
     if meta.is_file()
-        && let Some(owned) = ledger.managed_paths.get(ledger_key)
-        && owned.kind == OwnedKind::SeedOnce
-        && owned.target.is_some()
         && let Ok(bytes) = fs::read(dst_path)
-        && owned.sha256.as_deref() == Some(sha256_hex(&bytes).as_str())
     {
-        return Ok(());
+        let digest = sha256_hex(&bytes);
+        let matches_owned_file = |owned: &OwnedPath| {
+            owned.sha256.as_deref() == Some(digest.as_str())
+                && ((owned.kind == OwnedKind::SeedOnce && owned.target.is_some())
+                    || owned.kind == OwnedKind::ManagedFile)
+        };
+        if ledger
+            .managed_paths
+            .get(ledger_key)
+            .is_some_and(matches_owned_file)
+            || lookup_all_owned_aliases(ledger, dst_path, ledger_key)
+                .iter()
+                .any(|(_, owned)| matches_owned_file(owned))
+        {
+            return Ok(());
+        }
     }
 
     Err(EditError::Conflict {
         path: normalize_home_path(dst_path, home),
         reason: "refused to overwrite unowned regular file or directory with symlink".to_owned(),
     })
+}
+
+fn canonicalize_parent_keep_leaf(path: &Path) -> PathBuf {
+    let Some(leaf) = path.file_name() else {
+        return fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    };
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    match fs::canonicalize(parent) {
+        Ok(canon_parent) => canon_parent.join(leaf),
+        Err(_) => path.to_path_buf(),
+    }
 }
 
 fn symlink_matches_owned_target(dst: &Path, owned_target: Option<&str>) -> bool {
@@ -2338,19 +3158,27 @@ fn symlink_matches_owned_target(dst: &Path, owned_target: Option<&str>) -> bool 
     let resolved_raw = if raw_target.is_absolute() {
         raw_target
     } else {
-        dst.parent()
-            .map_or(raw_target.clone(), |p| p.join(&raw_target))
+        let base = dst
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .or_else(|| dst.parent().map(Path::to_path_buf));
+        base.map_or(raw_target.clone(), |p| p.join(&raw_target))
     };
-    if normalize_plan_path(&path_to_posix(&resolved_raw)) == normalize_plan_path(expected) {
+    let norm_raw = normalize_plan_path(&path_to_posix(&resolved_raw));
+    let norm_exp = normalize_plan_path(expected);
+    if norm_raw == norm_exp {
         return true;
     }
-    match (fs::canonicalize(dst), fs::canonicalize(Path::new(expected))) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    let one_hop_raw = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(
+        Path::new(&norm_raw),
+    )));
+    let one_hop_exp = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(
+        Path::new(&norm_exp),
+    )));
+    one_hop_raw == one_hop_exp
 }
 
-/// Returns `true` when `dst` is already a symlink resolving to `expected_src`.
+/// Returns `true` when `dst` is already a symlink whose direct target equals `expected_src`.
 pub(crate) fn symlink_already_matches(dst: &Path, expected_src: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dst) else {
         return false;
@@ -2359,6 +3187,84 @@ pub(crate) fn symlink_already_matches(dst: &Path, expected_src: &Path) -> bool {
         return false;
     }
     symlink_matches_owned_target(dst, Some(&path_to_posix(expected_src)))
+}
+
+/// Returns `true` when `dst` is already converged to `expected_src` for the current plan:
+/// - Always `true` on a direct one-hop target match.
+/// - For chained symlinks (e.g. `~/.claude/CLAUDE.md -> ~/.codex/AGENTS.md -> ~/dot/AGENTS.md`),
+///   returns `true` only if `dst` transitively resolves to `expected_src` AND no intermediate
+///   hop in the chain is being removed or retargeted by another op in `all_ops`.
+pub(crate) fn symlink_converged_for_plan(
+    dst: &Path,
+    expected_src: &Path,
+    all_ops: &[PlanOp],
+) -> bool {
+    if symlink_already_matches(dst, expected_src) {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let (Ok(canon_dst), Ok(canon_exp)) = (fs::canonicalize(dst), fs::canonicalize(expected_src))
+    else {
+        return false;
+    };
+    if canon_dst != canon_exp {
+        return false;
+    }
+
+    let self_norm = normalize_plan_path(&path_to_posix(dst));
+    let self_one_hop = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(dst)));
+
+    let mut changing_paths: BTreeSet<String> = BTreeSet::new();
+    for op in all_ops {
+        let p = match op {
+            PlanOp::RemoveManagedPath { dst: p, .. }
+            | PlanOp::EnsureSymlink { dst: p, .. }
+            | PlanOp::SeedOnceFile { dst: p, .. }
+            | PlanOp::WriteManagedFile { dst: p, .. }
+            | PlanOp::WriteCodexManualSidecar { dst: p, .. } => p.as_str(),
+            _ => continue,
+        };
+        let norm_p = normalize_plan_path(p);
+        let one_hop_p =
+            normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(Path::new(p))));
+        if norm_p == self_norm || one_hop_p == self_one_hop {
+            continue;
+        }
+        changing_paths.insert(norm_p);
+        changing_paths.insert(one_hop_p);
+    }
+
+    // Walk every intermediate hop of the symlink chain; if any hop is being removed or
+    // retargeted in this plan, we must NOT treat `dst` as converged.
+    let mut current = dst.to_path_buf();
+    for _ in 0..16 {
+        let Ok(raw_target) = fs::read_link(&current) else {
+            break;
+        };
+        let next = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            let base = current
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .or_else(|| current.parent().map(Path::to_path_buf));
+            base.map_or(raw_target.clone(), |p| p.join(&raw_target))
+        };
+        let norm_next = normalize_plan_path(&path_to_posix(&next));
+        let one_hop_next = normalize_plan_path(&path_to_posix(&canonicalize_parent_keep_leaf(
+            Path::new(&norm_next),
+        )));
+        if changing_paths.contains(&norm_next) || changing_paths.contains(&one_hop_next) {
+            return false;
+        }
+        current = PathBuf::from(norm_next);
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -2409,6 +3315,7 @@ fn rollback_slot_key(op: &PlanOp) -> (String, String) {
         PlanOp::TomlSetCompat { flag, .. } => compat_ledger_key(flag),
         PlanOp::EnsureSymlink { .. }
         | PlanOp::SeedOnceFile { .. }
+        | PlanOp::WriteManagedFile { .. }
         | PlanOp::WriteCodexManualSidecar { .. }
         | PlanOp::RemoveManagedPath { .. } => String::new(),
     };
@@ -2488,11 +3395,12 @@ fn expected_post_state_for_started(entry: &TxOpRecord) -> Option<PostState> {
                 target: normalize_plan_path(src),
             }
         }),
-        PlanOp::SeedOnceFile { .. } | PlanOp::WriteCodexManualSidecar { .. } => {
-            expected_sha256_from_delta(&entry.ledger_delta).map(|sha| PostState::FileHash {
+        PlanOp::SeedOnceFile { .. }
+        | PlanOp::WriteManagedFile { .. }
+        | PlanOp::WriteCodexManualSidecar { .. } => expected_sha256_from_delta(&entry.ledger_delta)
+            .map(|sha| PostState::FileHash {
                 sha256: sha.to_owned(),
-            })
-        }
+            }),
         PlanOp::RemoveManagedPath { .. } => Some(if matches!(entry.pre_image, PreImage::NoOp) {
             PostState::NoOp
         } else {
@@ -2779,7 +3687,9 @@ fn disk_matches_pre_image(
             let canonical = sha256_hex(CODEX_MANUAL_SIDECAR_YAML.as_bytes());
             Ok(file_matches_sha256(path, &canonical))
         }
-        PreImage::SeedOnceSource { sha256, .. } => Ok(file_matches_sha256(path, sha256)),
+        PreImage::SeedOnceSource { sha256, .. } | PreImage::ManagedFile { sha256 } => {
+            Ok(file_matches_sha256(path, sha256))
+        }
         PreImage::McpKeyAbsent {
             format,
             server_name,
@@ -2832,7 +3742,71 @@ fn file_matches_sha256(path: &Path, expected: &str) -> bool {
     fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == expected)
 }
 
-fn restore_pre_image(entry: &TxOpRecord, home: &Path) -> Result<(), EditError> {
+fn is_valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn managed_blob_path(state_dir: &Path, sha256: &str) -> Option<PathBuf> {
+    is_valid_sha256_hex(sha256).then(|| state_dir.join("blobs").join(sha256))
+}
+
+fn store_managed_blob(
+    state_dir: &Path,
+    sha256: &str,
+    bytes: &[u8],
+    home: &Path,
+) -> Result<(), EditError> {
+    let Some(path) = managed_blob_path(state_dir, sha256) else {
+        return Err(EditError::InvalidOperation {
+            detail: format!("invalid managed blob digest '{sha256}'"),
+        });
+    };
+    if managed_blob_matches(state_dir, sha256) {
+        return Ok(());
+    }
+    atomic_write_bytes(&path, bytes, home, true)
+}
+
+fn managed_blob_matches(state_dir: &Path, sha256: &str) -> bool {
+    let Some(path) = managed_blob_path(state_dir, sha256) else {
+        return false;
+    };
+    file_matches_sha256(&path, sha256)
+}
+
+fn read_managed_blob(state_dir: &Path, sha256: &str, home: &Path) -> Result<Vec<u8>, EditError> {
+    let Some(path) = managed_blob_path(state_dir, sha256) else {
+        return Err(EditError::InvalidOperation {
+            detail: format!("invalid managed blob digest '{sha256}'"),
+        });
+    };
+    let meta = fs::symlink_metadata(&path).map_err(|_| EditError::PostApplyModified {
+        path: normalize_home_path(&path, home),
+        detail: "managed file backup blob is no longer readable for rollback".to_owned(),
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(EditError::PostApplyModified {
+            path: normalize_home_path(&path, home),
+            detail: "managed file backup blob is not a regular file".to_owned(),
+        });
+    }
+    let bytes = fs::read(&path).map_err(|_| EditError::PostApplyModified {
+        path: normalize_home_path(&path, home),
+        detail: "managed file backup blob could not be read for rollback".to_owned(),
+    })?;
+    if sha256_hex(&bytes) != sha256 {
+        return Err(EditError::PostApplyModified {
+            path: normalize_home_path(&path, home),
+            detail: "managed file backup blob digest mismatch".to_owned(),
+        });
+    }
+    Ok(bytes)
+}
+
+fn restore_pre_image(entry: &TxOpRecord, state_dir: &Path, home: &Path) -> Result<(), EditError> {
     let path = Path::new(entry.op.target_path());
     ensure_absolute_path(path)?;
     ensure_not_protected_target(path, home)?;
@@ -2865,6 +3839,11 @@ fn restore_pre_image(entry: &TxOpRecord, home: &Path) -> Result<(), EditError> {
                         .to_owned(),
                 });
             }
+            atomic_write_bytes(path, &bytes, home, false)
+        }
+        PreImage::ManagedFile { sha256 } => {
+            ensure_not_mixed_state_non_slice(path, home)?;
+            let bytes = read_managed_blob(state_dir, sha256, home)?;
             atomic_write_bytes(path, &bytes, home, false)
         }
         PreImage::McpKeyAbsent {
@@ -3118,11 +4097,26 @@ fn seed_source_matches_sha256(seed_src: &Path, expected_sha: &str, home: &Path) 
 fn apply_ledger_delta(ledger: &mut OwnershipLedger, delta: &LedgerDelta) {
     match delta {
         LedgerDelta::NoOp => {}
-        LedgerDelta::SetPath { path, next, .. } => {
+        LedgerDelta::SetPath {
+            path,
+            replaced_aliases,
+            next,
+            ..
+        } => {
+            for (old_path, _) in replaced_aliases {
+                ledger.managed_paths.remove(old_path);
+            }
             ledger.managed_paths.insert(path.clone(), next.clone());
         }
-        LedgerDelta::RemovePath { path, .. } => {
+        LedgerDelta::RemovePath {
+            path,
+            extra_aliases,
+            ..
+        } => {
             ledger.managed_paths.remove(path);
+            for (old_path, _) in extra_aliases {
+                ledger.managed_paths.remove(old_path);
+            }
         }
         LedgerDelta::AddKey {
             file,
@@ -3148,15 +4142,34 @@ fn apply_ledger_delta(ledger: &mut OwnershipLedger, delta: &LedgerDelta) {
 fn invert_ledger_delta(ledger: &mut OwnershipLedger, delta: &LedgerDelta) {
     match delta {
         LedgerDelta::NoOp => {}
-        LedgerDelta::SetPath { path, previous, .. } => {
+        LedgerDelta::SetPath {
+            path,
+            previous,
+            replaced_aliases,
+            ..
+        } => {
             if let Some(prev) = previous {
                 ledger.managed_paths.insert(path.clone(), prev.clone());
             } else {
                 ledger.managed_paths.remove(path);
             }
+            for (old_path, old_owned) in replaced_aliases {
+                ledger
+                    .managed_paths
+                    .insert(old_path.clone(), old_owned.clone());
+            }
         }
-        LedgerDelta::RemovePath { path, previous } => {
+        LedgerDelta::RemovePath {
+            path,
+            previous,
+            extra_aliases,
+        } => {
             ledger.managed_paths.insert(path.clone(), previous.clone());
+            for (old_path, old_owned) in extra_aliases {
+                ledger
+                    .managed_paths
+                    .insert(old_path.clone(), old_owned.clone());
+            }
         }
         LedgerDelta::AddKey {
             file,
@@ -3413,10 +4426,7 @@ pub(crate) fn annotate_parse_path(err: EditError, path: &Path, home: &Path) -> E
 // ---------------------------------------------------------------------------
 
 fn ensure_parent_dir(path: &Path, home: &Path, private_mode: bool) -> Result<PathBuf, EditError> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let parent = resolve_writable_parent_dir(path, None, home)?;
     fs::create_dir_all(&parent).map_err(|e| EditError::Io {
         path: normalize_home_path(&parent, home),
         message: e.to_string(),

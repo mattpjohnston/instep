@@ -803,13 +803,17 @@ fn sample_explain_manifest() -> ManifestFile {
                 local_only: false,
             },
         )]),
+        files: Vec::new(),
+        agents: BTreeMap::new(),
         skills: vec![SkillSourceSpec {
             id: "pack-a".to_owned(),
             source: SkillOrigin::Git {
                 url: "https://git.example/pack".to_owned(),
                 git_ref: "v1".to_owned(),
+                subpath: None,
             },
             include: vec!["rust-craft".to_owned()],
+            exclude: Vec::new(),
             rename: BTreeMap::from([("rust-craft".to_owned(), "rust-pro".to_owned())]),
             harnesses: vec![HarnessId::Claude],
             target: None,
@@ -848,6 +852,8 @@ fn sample_explain_manifest() -> ManifestFile {
             when: Some(work_pred),
             local_only: false,
             instructions: BTreeMap::new(),
+            files: Vec::new(),
+            agents: BTreeMap::new(),
             skills: Vec::new(),
             mcp: BTreeMap::from([(
                 "docs".to_owned(),
@@ -1063,5 +1069,142 @@ harnesses = ["claude"]
         &sample_vars(),
     );
     assert!(matches!(err, Err(ManifestError::TaintViolation { .. })));
+    Ok(())
+}
+
+#[test]
+fn files_and_agents_resolve_with_predicates_taint_and_repo_sandbox() -> TestResult {
+    let l0 = r#"
+schema = "instep.manifest/v1"
+
+[[files]]
+id = "stacks-doc"
+source = "${HOME}/dotfiles/agents/stacks.md"
+target = "${HOME}/.agents/stacks.md"
+
+[[files]]
+id = "linux-only-helper"
+source = "${HOME}/dotfiles/scripts/bg-compute"
+target = "${HOME}/.local/bin/bg-compute"
+when = { os = ["linux"] }
+
+[agents.scout]
+description = "Read-only scout for bounded questions."
+instructions = "Answer with exact file and line references. Do not edit files."
+read_only = true
+
+[agents.scout.models.claude]
+model = "opus"
+effort = "high"
+
+[agents.scout.models.codex]
+model = "gpt-6.3-astra"
+effort = "high"
+"#;
+    let l3 = r#"
+schema = "instep.manifest/v1"
+
+[[files]]
+id = "local-notes"
+source = "${LOCAL_DIR}/notes.md"
+target = "${HOME}/.agents/notes.md"
+mode = "seed-once"
+"#;
+    let resolved = resolve_layers(
+        &[
+            ManifestInput {
+                layer: LayerKind::Base,
+                label: "profile.toml".to_owned(),
+                manifest: parse_manifest_toml(l0, "profile.toml")?,
+            },
+            ManifestInput {
+                layer: LayerKind::LocalPrivate,
+                label: "local.toml".to_owned(),
+                manifest: parse_manifest_toml(l3, "local.toml")?,
+            },
+        ],
+        &sample_facts(),
+        &sample_vars(),
+    )?;
+
+    assert!(resolved.files.contains_key("stacks-doc"));
+    assert!(!resolved.files.contains_key("linux-only-helper"));
+    assert!(resolved.files.contains_key("local-notes"));
+    assert!(resolved.agents.contains_key("scout"));
+    assert!(explain_layered_resource(&resolved, "file:stacks-doc").found);
+    assert!(explain_layered_resource(&resolved, "agent:scout").found);
+    assert_eq!(
+        explain_layered_resource(&resolved, "file:linux-only-helper")
+            .skipped_by_predicate
+            .len(),
+        1
+    );
+
+    let public = resolved.public_view();
+    assert!(public.files.contains_key("stacks-doc"));
+    assert!(!public.files.contains_key("local-notes"));
+
+    // Tracked L0 referencing ${LOCAL_DIR} in [[files]] must fail with TaintViolation.
+    let bad_taint = r#"
+schema = "instep.manifest/v1"
+[[files]]
+id = "leak"
+source = "${LOCAL_DIR}/secret.md"
+target = "${HOME}/.agents/leak.md"
+"#;
+    let err = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::Base,
+            label: "profile.toml".to_owned(),
+            manifest: parse_manifest_toml(bad_taint, "profile.toml")?,
+        }],
+        &sample_facts(),
+        &sample_vars(),
+    );
+    assert!(matches!(err, Err(ManifestError::TaintViolation { .. })));
+
+    // L4 repo [[files]] escaping ${REPO_ROOT} must fail with RepoSandboxViolation.
+    let bad_repo = r#"
+schema = "instep.manifest/v1"
+[[files]]
+id = "escape"
+source = "${REPO_ROOT}/docs/guide.md"
+target = "${HOME}/.agents/escape.md"
+"#;
+    let err = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::Repo,
+            label: ".agents/manifest.toml".to_owned(),
+            manifest: parse_manifest_toml(bad_repo, ".agents/manifest.toml")?,
+        }],
+        &sample_facts(),
+        &sample_vars(),
+    );
+    assert!(matches!(
+        err,
+        Err(ManifestError::RepoSandboxViolation { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn repo_local_local_only_skill_without_explicit_target_fails_taint_barrier() -> TestResult {
+    let bad_l5_skill = r#"
+schema = "instep.manifest/v1"
+[[skills]]
+id = "private-repo-skill"
+local_only = true
+source = { kind = "local", path = "${REPO_ROOT}/skills/private" }
+"#;
+    let err_l5 = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::RepoLocal,
+            label: ".agents/manifest.local.toml".to_owned(),
+            manifest: parse_manifest_toml(bad_l5_skill, ".agents/manifest.local.toml")?,
+        }],
+        &sample_facts(),
+        &sample_vars(),
+    );
+    assert!(matches!(err_l5, Err(ManifestError::TaintViolation { .. })));
     Ok(())
 }

@@ -7,12 +7,16 @@ pub mod cas;
 pub mod structural;
 pub mod wal;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use instep_core::{PLAN_SCHEMA_V1, PlanOp, PlanPaths, PlanSkip, ProjectionPlan};
+use instep_core::{
+    MaterializedSkill, OwnershipLedger, PLAN_SCHEMA_V1, PlanOp, PlanPaths, PlanSkip,
+    ProjectionPlan, is_absolute_plan_path, normalize_plan_path,
+};
 use instep_discover::DiscoverOptions;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -39,7 +43,7 @@ pub use wal::{
     TxStatus, apply_plan, find_unfinished_tx, load_ledger, load_tx_journal, resume_tx, rollback_tx,
 };
 
-use crate::wal::{annotate_parse_path, read_optional_utf8, symlink_already_matches};
+use crate::wal::{annotate_parse_path, read_optional_utf8};
 
 /// Typed errors returned by structural edits, WAL transactions, and CAS checks.
 #[derive(Debug, Error)]
@@ -159,6 +163,197 @@ pub struct RollbackReport {
     pub restored_paths: Vec<String>,
 }
 
+fn canonicalize_deepest_existing_dir(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        cur = parent;
+    }
+}
+
+fn resolve_dir_identity(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    // Follow dangling symlink chains so aliasing is detected even before the target dir exists.
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let Ok(raw_target) = fs::read_link(&cur) else {
+            break;
+        };
+        let next = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            let base = cur
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .or_else(|| cur.parent().map(Path::to_path_buf));
+            if let Some(p) = base {
+                p.join(raw_target)
+            } else {
+                raw_target
+            }
+        };
+        cur = PathBuf::from(normalize_plan_path(&path_to_posix(&next)));
+    }
+    canonicalize_deepest_existing_dir(&cur)
+}
+
+fn add_alias_group(candidates: &[PathBuf], aliases: &mut BTreeMap<String, String>) {
+    let mut by_identity: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for candidate in candidates {
+        let norm = normalize_plan_path(&path_to_posix(candidate));
+        if norm.is_empty() || !is_absolute_plan_path(&norm) {
+            continue;
+        }
+        let identity = resolve_dir_identity(candidate);
+        let group = by_identity.entry(identity).or_default();
+        if !group.contains(&norm) {
+            group.push(norm);
+        }
+    }
+    for group in by_identity.into_values() {
+        if group.len() < 2 {
+            continue;
+        }
+        // Prefer the first non-symlink candidate (existing real directory or not-yet-created
+        // target) so the chosen representative stays identical before and after directory
+        // creation and even when symlink aliases are added after an earlier apply. Fall back
+        // to the first candidate in priority order only when every candidate is a symlink.
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let representative = group
+            .iter()
+            .find(|p| {
+                fs::symlink_metadata(p).map_or_else(
+                    |e| e.kind() == ErrorKind::NotFound,
+                    |m| !m.file_type().is_symlink(),
+                )
+            })
+            .unwrap_or(first);
+        for member in &group {
+            if member != representative {
+                aliases.insert(member.clone(), representative.clone());
+            }
+        }
+    }
+}
+
+/// Populate `paths.skill_dir_aliases` read-only across home, repository, ledger, and custom
+/// `[[skills]]` directories so any two paths resolving to the same physical directory map to one
+/// stable representative.
+pub fn populate_skill_dir_aliases(
+    paths: &mut PlanPaths,
+    materialized: &[MaterializedSkill],
+    ledger: &OwnershipLedger,
+) {
+    let mut aliases = BTreeMap::new();
+
+    let home = PathBuf::from(&paths.home);
+    let mut home_candidates = vec![
+        home.join(".agents").join("skills"),
+        home.join(".claude").join("skills"),
+        home.join(".gemini").join("config").join("skills"),
+    ];
+    let mut extra_home = BTreeSet::new();
+    for skill in materialized.iter().filter(|s| s.repo_root.is_none()) {
+        if let Some(target) = &skill.target {
+            extra_home.insert(normalize_plan_path(target));
+        }
+        if let Some(parent) = Path::new(&skill.source_path).parent() {
+            extra_home.insert(normalize_plan_path(&path_to_posix(parent)));
+        }
+    }
+    for (dst, owned) in &ledger.managed_paths {
+        if owned.repo_root.is_none()
+            && let Some(parent) = Path::new(dst).parent()
+        {
+            extra_home.insert(normalize_plan_path(&path_to_posix(parent)));
+        }
+    }
+    for dir in extra_home {
+        home_candidates.push(PathBuf::from(dir));
+    }
+    add_alias_group(&home_candidates, &mut aliases);
+
+    let mut repos = BTreeSet::new();
+    if let Some(repo) = paths.repo_root.as_deref() {
+        repos.insert(normalize_plan_path(repo));
+    }
+    for skill in materialized {
+        if let Some(repo) = skill.repo_root.as_deref() {
+            repos.insert(normalize_plan_path(repo));
+        }
+    }
+    for owned in ledger.managed_paths.values() {
+        if let Some(repo) = owned.repo_root.as_deref() {
+            repos.insert(normalize_plan_path(repo));
+        }
+    }
+    for repo in repos {
+        let repo_path = PathBuf::from(&repo);
+        let mut repo_candidates = vec![
+            repo_path.join(".agents").join("skills"),
+            repo_path.join(".claude").join("skills"),
+        ];
+        let mut extra_repo = BTreeSet::new();
+        for skill in materialized.iter().filter(|s| {
+            s.repo_root.as_deref().map(normalize_plan_path).as_deref() == Some(repo.as_str())
+        }) {
+            if let Some(target) = &skill.target {
+                let anchored = if is_absolute_plan_path(target) {
+                    normalize_plan_path(target)
+                } else {
+                    normalize_plan_path(&format!("{repo}/{target}"))
+                };
+                extra_repo.insert(anchored);
+            }
+            if let Some(parent) = Path::new(&skill.source_path).parent() {
+                extra_repo.insert(normalize_plan_path(&path_to_posix(parent)));
+            }
+        }
+        for (dst, owned) in &ledger.managed_paths {
+            if owned
+                .repo_root
+                .as_deref()
+                .map(normalize_plan_path)
+                .as_deref()
+                == Some(repo.as_str())
+                && let Some(parent) = Path::new(dst).parent()
+            {
+                extra_repo.insert(normalize_plan_path(&path_to_posix(parent)));
+            }
+        }
+        for dir in extra_repo {
+            repo_candidates.push(PathBuf::from(dir));
+        }
+        add_alias_group(&repo_candidates, &mut aliases);
+    }
+
+    paths.skill_dir_aliases = aliases;
+}
+
 /// Derive pure [`PlanPaths`] from [`DiscoverOptions`], checking read-only whether an existing
 /// `opencode.json` file is already present before defaulting to `opencode.jsonc`.
 #[must_use]
@@ -194,7 +389,7 @@ pub fn plan_paths_from_discover_options(options: &DiscoverOptions) -> PlanPaths 
         .ok()
         .or_else(|| options.cwd.is_absolute().then(|| options.cwd.clone()))
         .map(|p| path_to_posix(&p));
-    PlanPaths {
+    let mut paths = PlanPaths {
         home: path_to_posix(&options.home_dir),
         repo_root,
         codex_home: options.codex_home.as_deref().map(path_to_posix),
@@ -202,7 +397,10 @@ pub fn plan_paths_from_discover_options(options: &DiscoverOptions) -> PlanPaths 
         copilot_home: options.copilot_home.as_deref().map(path_to_posix),
         opencode_config,
         amp_config,
-    }
+        skill_dir_aliases: BTreeMap::new(),
+    };
+    populate_skill_dir_aliases(&mut paths, &[], &OwnershipLedger::empty());
+    paths
 }
 
 /// Inspect existing files and symlinks strictly read-only, dropping every operation in `plan` that
@@ -220,9 +418,33 @@ pub fn filter_noop_ops(plan: &ProjectionPlan, home: &Path) -> Result<ProjectionP
     ensure_absolute_path(home)?;
     let mut active_ops = Vec::with_capacity(plan.ops.len());
     for op in &plan.ops {
-        if op_needs_execution(op, home)? {
+        if op_needs_execution(op, &plan.ops, home)? {
             active_ops.push(op.clone());
         }
+    }
+    // Iterate `EnsureSymlink` convergence to a fixed point so arbitrarily long unowned symlink
+    // chains drop cleanly once downstream hops are themselves determined to be no-ops, while
+    // chains passing through any genuinely executing op remain active.
+    loop {
+        let mut next_ops = Vec::with_capacity(active_ops.len());
+        for op in &active_ops {
+            let keep = match op {
+                PlanOp::EnsureSymlink { dst, src, .. } => !crate::wal::symlink_converged_for_plan(
+                    Path::new(dst),
+                    Path::new(src),
+                    &active_ops,
+                ),
+                _ => true,
+            };
+            if keep {
+                next_ops.push(op.clone());
+            }
+        }
+        if next_ops.len() == active_ops.len() {
+            active_ops = next_ops;
+            break;
+        }
+        active_ops = next_ops;
     }
     Ok(ProjectionPlan {
         schema: PLAN_SCHEMA_V1.to_owned(),
@@ -239,29 +461,64 @@ fn ensure_standard_target(path: &Path, home: &Path) -> Result<(), EditError> {
     ensure_not_reserved_skill_dir(path, home)
 }
 
-fn op_needs_execution(op: &PlanOp, home: &Path) -> Result<bool, EditError> {
+fn op_needs_execution(op: &PlanOp, all_ops: &[PlanOp], home: &Path) -> Result<bool, EditError> {
     match op {
         PlanOp::EnsureSymlink { .. }
         | PlanOp::SeedOnceFile { .. }
+        | PlanOp::WriteManagedFile { .. }
         | PlanOp::WriteCodexManualSidecar { .. }
-        | PlanOp::RemoveManagedPath { .. } => path_op_needs_execution(op, home),
+        | PlanOp::RemoveManagedPath { .. } => path_op_needs_execution(op, all_ops, home),
         _ => config_op_needs_execution(op, home),
     }
 }
 
-fn path_op_needs_execution(op: &PlanOp, home: &Path) -> Result<bool, EditError> {
+fn path_op_needs_execution(
+    op: &PlanOp,
+    all_ops: &[PlanOp],
+    home: &Path,
+) -> Result<bool, EditError> {
     match op {
         PlanOp::EnsureSymlink { dst, src, .. } => {
             let dst_path = Path::new(dst);
             ensure_standard_target(dst_path, home)?;
             ensure_safe_source_path(Path::new(src), home)?;
-            Ok(!symlink_already_matches(dst_path, Path::new(src)))
+            Ok(!crate::wal::symlink_converged_for_plan(
+                dst_path,
+                Path::new(src),
+                all_ops,
+            ))
         }
         PlanOp::SeedOnceFile { dst, src, .. } => {
             let dst_path = Path::new(dst);
             ensure_standard_target(dst_path, home)?;
             ensure_safe_source_path(Path::new(src), home)?;
             Ok(fs::symlink_metadata(dst_path).is_err())
+        }
+        PlanOp::WriteManagedFile {
+            dst,
+            content,
+            content_sha256,
+            ..
+        } => {
+            let dst_path = Path::new(dst);
+            ensure_standard_target(dst_path, home)?;
+            let Ok(meta) = fs::symlink_metadata(dst_path) else {
+                return Ok(true);
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Ok(true);
+            }
+            let existing = fs::read(dst_path).map_err(|e| EditError::Io {
+                path: instep_discover::normalize_home_path(dst_path, home),
+                message: e.to_string(),
+            })?;
+            if !content.is_empty() {
+                Ok(existing != content.as_bytes())
+            } else if !content_sha256.is_empty() {
+                Ok(sha256_hex(&existing) != *content_sha256)
+            } else {
+                Ok(true)
+            }
         }
         PlanOp::WriteCodexManualSidecar { dst, .. } => {
             let dst_path = Path::new(dst);

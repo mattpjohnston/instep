@@ -2343,3 +2343,107 @@ fn legacy_unit2_wal_journal_and_mcp_digest_remain_compatible() -> TestResult {
     assert!(fs::read_to_string(&oc_cfg)?.contains("https://v2.example/mcp"));
     Ok(())
 }
+
+#[test]
+fn write_managed_file_create_update_conflict_rollback_and_prune_preserve_user_edits() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let agent_dst = home.join(".claude/agents/scout.md");
+    let unowned_dst = home.join(".claude/agents/manual.md");
+    write_file(&unowned_dst, "# Hand-written agent\n")?;
+
+    // Unowned regular file must fail closed with Conflict.
+    let conflict_plan = plan_from_ops(vec![PlanOp::WriteManagedFile {
+        dst: path_to_posix(&unowned_dst),
+        content: "---\nname: manual\n---\n".to_owned(),
+        content_sha256: String::new(),
+        harness: Some(HarnessId::Claude),
+        reason: "conflict".to_owned(),
+    }]);
+    assert!(matches!(
+        apply_plan(&conflict_plan, &state, &home, false, &ApplyHooks::default()),
+        Err(EditError::Conflict { .. })
+    ));
+
+    // Create managed file v1 -> verify ledger ownership, secret-free WAL (no raw content), & no-op.
+    let v1 = "---\nname: scout\n---\n\nUNIQUE_MANAGED_BODY_V1.\n";
+    let plan_v1 = plan_from_ops(vec![PlanOp::WriteManagedFile {
+        dst: path_to_posix(&agent_dst),
+        content: v1.to_owned(),
+        content_sha256: String::new(),
+        harness: Some(HarnessId::Claude),
+        reason: "portable agent v1".to_owned(),
+    }]);
+    let rep1 = apply_plan(&plan_v1, &state, &home, false, &ApplyHooks::default())?;
+    let tx1 = rep1.txid.ok_or("expected tx1")?;
+    assert_eq!(rep1.applied_ops, 1);
+    assert_eq!(fs::read_to_string(&agent_dst)?, v1);
+    let tx1_raw = fs::read_to_string(state.join("tx").join(format!("{tx1}.json")))?;
+    assert!(
+        !tx1_raw.contains("UNIQUE_MANAGED_BODY_V1"),
+        "WAL tx journal must store content_sha256 only, never raw file content: {tx1_raw}"
+    );
+    let ledger = load_ledger(&state)?;
+    assert_eq!(
+        ledger
+            .managed_paths
+            .get(&path_to_posix(&agent_dst))
+            .map(|o| o.kind),
+        Some(OwnedKind::ManagedFile)
+    );
+    let rep_noop = apply_plan(&plan_v1, &state, &home, false, &ApplyHooks::default())?;
+    assert_eq!(rep_noop.applied_ops, 0);
+
+    // Switch ManagedFile -> EnsureSymlink and back (Symlink -> ManagedFile), verifying rollback!
+    let link_src = home.join("dotfiles/agents/scout.md");
+    write_file(&link_src, "# Linked scout\n")?;
+    let switch_plan = plan_from_ops(vec![PlanOp::EnsureSymlink {
+        dst: path_to_posix(&agent_dst),
+        src: path_to_posix(&link_src),
+        harness: Some(HarnessId::Claude),
+        reason: "switch to source symlink".to_owned(),
+    }]);
+    let rep_link = apply_plan(&switch_plan, &state, &home, false, &ApplyHooks::default())?;
+    let tx_link = rep_link.txid.ok_or("expected tx_link")?;
+    assert!(fs::symlink_metadata(&agent_dst)?.file_type().is_symlink());
+    rollback_tx(&state, &tx_link, &home)?;
+    assert!(!fs::symlink_metadata(&agent_dst)?.file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&agent_dst)?, v1);
+
+    // Apply Symlink then switch Symlink -> ManagedFile v2, then rollback to Symlink!
+    let _ = apply_plan(&switch_plan, &state, &home, false, &ApplyHooks::default())?;
+    let v2 = "---\nname: scout\n---\n\nVersion 2.\n";
+    let plan_v2 = plan_from_ops(vec![PlanOp::WriteManagedFile {
+        dst: path_to_posix(&agent_dst),
+        content: v2.to_owned(),
+        content_sha256: String::new(),
+        harness: Some(HarnessId::Claude),
+        reason: "switch symlink back to portable agent v2".to_owned(),
+    }]);
+    let rep2 = apply_plan(&plan_v2, &state, &home, false, &ApplyHooks::default())?;
+    let tx2 = rep2.txid.ok_or("expected tx2")?;
+    assert_eq!(fs::read_to_string(&agent_dst)?, v2);
+    rollback_tx(&state, &tx2, &home)?;
+    assert!(fs::symlink_metadata(&agent_dst)?.file_type().is_symlink());
+
+    // Switch back to v2, then prune unchanged managed file and roll back prune.
+    let _ = apply_plan(&plan_v2, &state, &home, false, &ApplyHooks::default())?;
+    let prune = plan_from_ops(vec![PlanOp::RemoveManagedPath {
+        dst: path_to_posix(&agent_dst),
+        reason: "removed from profile".to_owned(),
+    }]);
+    let rep_prune = apply_plan(&prune, &state, &home, false, &ApplyHooks::default())?;
+    let tx_prune = rep_prune.txid.ok_or("expected prune tx")?;
+    assert!(!agent_dst.exists());
+    rollback_tx(&state, &tx_prune, &home)?;
+    assert_eq!(fs::read_to_string(&agent_dst)?, v2);
+
+    // External hand-edit must be preserved by prune.
+    write_file(&agent_dst, "# User edited scout\n")?;
+    let rep_preserve = apply_plan(&prune, &state, &home, false, &ApplyHooks::default())?;
+    assert_eq!(rep_preserve.skipped.len(), 1);
+    assert_eq!(fs::read_to_string(&agent_dst)?, "# User edited scout\n");
+    Ok(())
+}

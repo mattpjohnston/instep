@@ -6,13 +6,14 @@
 //! network I/O.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     HarnessId, HarnessSnapshot, HostSnapshot, McpExposure, McpSpecTransport, ProjectionMode,
-    ResolvedMcpServer, ResolvedProfile,
+    ResolvedAgent, ResolvedMcpServer, ResolvedProfile,
 };
 
 /// Schema identifier for projection plans.
@@ -36,6 +37,7 @@ pub enum OwnedKind {
     Symlink,
     SeedOnce,
     CodexSidecar,
+    ManagedFile,
 }
 
 /// Ownership record for a single managed filesystem path.
@@ -99,6 +101,8 @@ pub struct PlanPaths {
     pub opencode_config: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amp_config: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skill_dir_aliases: BTreeMap<String, String>,
 }
 
 impl PlanPaths {
@@ -113,7 +117,38 @@ impl PlanPaths {
             copilot_home: None,
             opencode_config: None,
             amp_config: None,
+            skill_dir_aliases: BTreeMap::new(),
         }
+    }
+
+    /// Resolved shared `~/.agents/skills` directory after applying directory aliases.
+    #[must_use]
+    pub fn shared_skills_root(&self) -> String {
+        self.resolve_skills_dir(&join_plan_path(&self.home, ".agents/skills"))
+    }
+
+    /// Resolved Claude skills directory (defaults to `${HOME}/.claude/skills`).
+    #[must_use]
+    pub fn claude_skills_root(&self) -> String {
+        self.resolve_skills_dir(&join_plan_path(&self.home, ".claude/skills"))
+    }
+
+    /// Resolved Antigravity skills directory (defaults to `${HOME}/.gemini/config/skills`).
+    #[must_use]
+    pub fn antigravity_skills_root(&self) -> String {
+        self.resolve_skills_dir(&join_plan_path(&self.home, ".gemini/config/skills"))
+    }
+
+    /// Resolved repository `.agents/skills` directory after applying directory aliases.
+    #[must_use]
+    pub fn repo_shared_skills_root(&self, repo_root: &str) -> String {
+        self.resolve_skills_dir(&join_plan_path(repo_root, ".agents/skills"))
+    }
+
+    /// Resolved repository `.claude/skills` directory after applying directory aliases.
+    #[must_use]
+    pub fn repo_claude_skills_root(&self, repo_root: &str) -> String {
+        self.resolve_skills_dir(&join_plan_path(repo_root, ".claude/skills"))
     }
 
     /// Resolved Codex home directory (`$CODEX_HOME` or `${HOME}/.codex`).
@@ -140,6 +175,17 @@ impl PlanPaths {
             || join_plan_path(&self.home, ".copilot"),
             normalize_plan_path,
         )
+    }
+
+    /// Resolve a skills directory alias (e.g. symlinked `~/.claude/skills`, repo `.claude/skills`,
+    /// or custom `target` directories pointing to the same physical directory) to one canonical
+    /// representative path so duplicate or self-referential ops are never emitted.
+    #[must_use]
+    pub fn resolve_skills_dir(&self, raw_dir: &str) -> String {
+        let norm = normalize_plan_path(raw_dir);
+        self.skill_dir_aliases
+            .get(&norm)
+            .map_or(norm, |alias| normalize_plan_path(alias))
     }
 
     /// Resolved `OpenCode` config path (existing `opencode.json` or default `opencode.jsonc`).
@@ -183,6 +229,42 @@ impl PlanPaths {
         match harness {
             HarnessId::Grok => Some(join_plan_path(&self.home, ".grok/config.toml")),
             HarnessId::Codex => Some(join_plan_path(&self.codex_root(), "config.toml")),
+            _ => None,
+        }
+    }
+
+    /// Target native agent definition file path for a harness, if supported.
+    #[must_use]
+    pub fn agent_file_path(
+        &self,
+        harness: HarnessId,
+        id: &str,
+        repo_scoped: bool,
+    ) -> Option<String> {
+        if repo_scoped {
+            let root = self.repo_root.as_deref()?;
+            return match harness {
+                HarnessId::Claude => Some(join_plan_path(root, &format!(".claude/agents/{id}.md"))),
+                HarnessId::Codex => Some(join_plan_path(root, &format!(".codex/agents/{id}.toml"))),
+                HarnessId::OpenCode => {
+                    Some(join_plan_path(root, &format!(".opencode/agents/{id}.md")))
+                }
+                _ => None,
+            };
+        }
+        match harness {
+            HarnessId::Claude => Some(join_plan_path(
+                &self.home,
+                &format!(".claude/agents/{id}.md"),
+            )),
+            HarnessId::Codex => Some(join_plan_path(
+                &self.codex_root(),
+                &format!("agents/{id}.toml"),
+            )),
+            HarnessId::OpenCode => Some(join_plan_path(
+                &self.home,
+                &format!(".config/opencode/agents/{id}.md"),
+            )),
             _ => None,
         }
     }
@@ -247,6 +329,27 @@ impl JsoncMcpLayout {
     }
 }
 
+/// One resolved skill tree ready to be materialized into `~/.agents/skills/<name>` and projected
+/// to client-specific skill directories and Codex manual sidecars in a single atomic plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MaterializedSkill {
+    pub name: String,
+    pub source_path: String,
+    pub manual_only: bool,
+    #[serde(default)]
+    pub has_codex_manual_policy: bool,
+    /// When `true`, `source_path` resides in an immutable content-addressed store whose tree
+    /// digest must never be mutated in place by writing a Codex sidecar into it.
+    #[serde(default)]
+    pub immutable_source: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+}
+
 /// Atomic planned filesystem or structural configuration operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -260,6 +363,15 @@ pub enum PlanOp {
     SeedOnceFile {
         dst: String,
         src: String,
+        harness: Option<HarnessId>,
+        reason: String,
+    },
+    WriteManagedFile {
+        dst: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_sha256: String,
         harness: Option<HarnessId>,
         reason: String,
     },
@@ -335,6 +447,7 @@ impl PlanOp {
         match self {
             Self::EnsureSymlink { dst, .. }
             | Self::SeedOnceFile { dst, .. }
+            | Self::WriteManagedFile { dst, .. }
             | Self::WriteCodexManualSidecar { dst, .. }
             | Self::RemoveManagedPath { dst, .. } => dst,
             Self::TomlSetMcp { file, .. }
@@ -347,33 +460,39 @@ impl PlanOp {
         }
     }
 
-    fn sort_key(&self) -> (u8, &str, &str) {
+    fn sort_key(&self) -> (u8, usize, &str, &str) {
         match self {
-            Self::EnsureSymlink { dst, src, .. } => (0, dst, src),
-            Self::SeedOnceFile { dst, src, .. } => (1, dst, src),
+            Self::EnsureSymlink { dst, src, .. } => (0, 0, dst, src),
+            Self::SeedOnceFile { dst, src, .. } => (1, 0, dst, src),
+            Self::WriteManagedFile { dst, reason, .. } => (2, 0, dst, reason),
             Self::WriteCodexManualSidecar {
                 dst, skill_name, ..
-            } => (2, dst, skill_name),
+            } => (3, 0, dst, skill_name),
             Self::TomlSetMcp {
                 file, server_name, ..
-            } => (3, file, server_name),
-            Self::TomlSetCompat { file, flag, .. } => (4, file, flag),
+            } => (4, 0, file, server_name),
+            Self::TomlSetCompat { file, flag, .. } => (5, 0, file, flag),
             Self::JsoncSetMcp {
                 file, server_name, ..
-            } => (5, file, server_name),
+            } => (6, 0, file, server_name),
             Self::JsonKeySliceSetMcp {
                 file, server_name, ..
-            } => (6, file, server_name),
+            } => (7, 0, file, server_name),
             Self::TomlRemoveMcp {
                 file, server_name, ..
-            } => (7, file, server_name),
+            } => (8, 0, file, server_name),
             Self::JsoncRemoveMcp {
                 file, server_name, ..
-            } => (8, file, server_name),
+            } => (9, 0, file, server_name),
             Self::JsonKeySliceRemoveMcp {
                 file, server_name, ..
-            } => (9, file, server_name),
-            Self::RemoveManagedPath { dst, reason } => (10, dst, reason),
+            } => (10, 0, file, server_name),
+            Self::RemoveManagedPath { dst, reason } => {
+                // Prune deepest paths first (e.g. `<skill>/agents/openai.yaml` before its parent
+                // `<skill>` symlink); rollback runs in reverse so parents are restored first.
+                let depth_desc = usize::MAX.saturating_sub(dst.matches('/').count());
+                (11, depth_desc, dst, reason)
+            }
         }
     }
 }
@@ -517,6 +636,22 @@ fn join_plan_path(base: &str, rel: &str) -> String {
     }
 }
 
+fn resolve_parent_via_aliases(path: &str, paths: &PlanPaths) -> String {
+    let norm = normalize_plan_path(path);
+    let Some((parent, leaf)) = norm.rsplit_once('/') else {
+        return norm;
+    };
+    if parent.is_empty() || leaf.is_empty() {
+        return norm;
+    }
+    let resolved_parent = paths.resolve_skills_dir(parent);
+    if resolved_parent == parent {
+        norm
+    } else {
+        join_plan_path(&resolved_parent, leaf)
+    }
+}
+
 fn expand_home_placeholder(raw: &str, home: &str) -> String {
     if raw == "${HOME}" {
         normalize_plan_path(home)
@@ -554,6 +689,198 @@ fn map_compat_flag(harness: HarnessId, raw_flag: &str) -> String {
     } else {
         format!("compat.{raw_flag}")
     }
+}
+
+fn yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_yaml_keyword = matches!(
+        lower.as_str(),
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off" | ".inf" | "-.inf" | ".nan"
+    );
+    let looks_numeric = trimmed.parse::<f64>().is_ok();
+    let needs_quotes = trimmed.is_empty()
+        || trimmed != raw
+        || is_yaml_keyword
+        || looks_numeric
+        || raw.contains('\n')
+        || raw.contains('\r')
+        || raw.contains(':')
+        || raw.contains('#')
+        || raw.contains('"')
+        || raw.contains('\'')
+        || raw.starts_with([
+            '-', '?', '*', '&', '!', '|', '>', '%', '@', '`', '[', '{', ']', '}', ',',
+        ]);
+    if needs_quotes {
+        serde_json::to_string(raw).unwrap_or_else(|_| format!("\"{}\"", raw.replace('"', "\\\"")))
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn toml_string_literal(raw: &str) -> String {
+    toml_edit::Value::from(raw).to_string()
+}
+
+fn render_claude_agent(
+    agent: &ResolvedAgent,
+    description: &str,
+    instructions: &str,
+    override_cfg: Option<&crate::AgentModelOverride>,
+) -> String {
+    let mut out = String::from("---\n");
+    let _ = writeln!(out, "name: {}", yaml_scalar(&agent.id));
+    let _ = writeln!(out, "description: {}", yaml_scalar(description));
+    if let Some(model) = override_cfg.and_then(|m| m.model.as_deref()) {
+        let _ = writeln!(out, "model: {}", yaml_scalar(model));
+    }
+    if let Some(effort) = override_cfg.and_then(|m| m.effort.as_deref()) {
+        let _ = writeln!(out, "effort: {}", yaml_scalar(effort));
+    }
+    let mut disallowed: Vec<String> = Vec::new();
+    if agent.read_only {
+        for tool in ["Edit", "Write", "NotebookEdit"] {
+            disallowed.push(tool.to_owned());
+        }
+    }
+    for tool in &agent.disallowed_tools {
+        if !disallowed.iter().any(|existing| existing == tool) {
+            disallowed.push(tool.clone());
+        }
+    }
+    if !disallowed.is_empty() {
+        let _ = writeln!(
+            out,
+            "disallowedTools: {}",
+            yaml_scalar(&disallowed.join(", "))
+        );
+    }
+    out.push_str("---\n\n");
+    out.push_str(instructions);
+    out.push('\n');
+    out
+}
+
+fn render_codex_agent(
+    agent: &ResolvedAgent,
+    description: &str,
+    instructions: &str,
+    override_cfg: Option<&crate::AgentModelOverride>,
+) -> Result<String, String> {
+    if !agent.disallowed_tools.is_empty() {
+        return Err(format!(
+            "Codex does not support per-tool disallowed_tools restrictions ([{}])",
+            agent.disallowed_tools.join(", ")
+        ));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "name = {}", toml_string_literal(&agent.id));
+    let _ = writeln!(out, "description = {}", toml_string_literal(description));
+    if let Some(model) = override_cfg.and_then(|m| m.model.as_deref()) {
+        let _ = writeln!(out, "model = {}", toml_string_literal(model));
+    }
+    if let Some(effort) = override_cfg.and_then(|m| m.effort.as_deref()) {
+        let _ = writeln!(
+            out,
+            "model_reasoning_effort = {}",
+            toml_string_literal(effort)
+        );
+    }
+    let sandbox = override_cfg
+        .and_then(|m| m.sandbox_mode.as_deref())
+        .or(agent.read_only.then_some("read-only"));
+    if let Some(mode) = sandbox {
+        let _ = writeln!(out, "sandbox_mode = {}", toml_string_literal(mode));
+    }
+    let _ = writeln!(
+        out,
+        "developer_instructions = {}",
+        toml_string_literal(instructions)
+    );
+    Ok(out)
+}
+
+fn render_opencode_agent(
+    agent: &ResolvedAgent,
+    description: &str,
+    instructions: &str,
+    override_cfg: Option<&crate::AgentModelOverride>,
+) -> String {
+    let mut out = String::from("---\n");
+    let _ = writeln!(out, "description: {}", yaml_scalar(description));
+    out.push_str("mode: subagent\n");
+    if let Some(model) = override_cfg.and_then(|m| m.model.as_deref()) {
+        let _ = writeln!(out, "model: {}", yaml_scalar(model));
+    }
+    let mut disabled_tools: Vec<String> = Vec::new();
+    if agent.read_only {
+        disabled_tools.push("write".to_owned());
+        disabled_tools.push("edit".to_owned());
+    }
+    for tool in &agent.disallowed_tools {
+        let lower = tool.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !disabled_tools.iter().any(|existing| existing == &lower) {
+            disabled_tools.push(lower);
+        }
+    }
+    if !disabled_tools.is_empty() {
+        out.push_str("tools:\n");
+        for tool in disabled_tools {
+            let _ = writeln!(out, "  {}: false", yaml_scalar(&tool));
+        }
+    }
+    out.push_str("---\n\n");
+    out.push_str(instructions);
+    out.push('\n');
+    out
+}
+
+fn render_portable_agent(harness: HarnessId, agent: &ResolvedAgent) -> Result<String, String> {
+    let Some(description) = agent.description.as_deref().map(str::trim) else {
+        return Err("portable agent is missing description".to_owned());
+    };
+    let Some(instructions) = agent.instructions.as_deref().map(str::trim) else {
+        return Err("portable agent is missing instructions".to_owned());
+    };
+    let override_cfg = agent.models.get(&harness);
+
+    match harness {
+        HarnessId::Claude => Ok(render_claude_agent(
+            agent,
+            description,
+            instructions,
+            override_cfg,
+        )),
+        HarnessId::Codex => render_codex_agent(agent, description, instructions, override_cfg),
+        HarnessId::OpenCode => Ok(render_opencode_agent(
+            agent,
+            description,
+            instructions,
+            override_cfg,
+        )),
+        _ => Err(format!(
+            "portable agent rendering not supported for {}",
+            harness.display_name()
+        )),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillMutability {
+    Mutable,
+    ImmutableStore,
+}
+
+struct EffectiveSkill {
+    name: String,
+    source_path: String,
+    shared_path: String,
+    manual_only: bool,
+    has_codex_manual_policy: bool,
+    mutability: SkillMutability,
+    harnesses: Vec<HarnessId>,
+    repo_root: Option<String>,
 }
 
 fn find_harness(snapshot: &HostSnapshot, id: HarnessId) -> Option<&HarnessSnapshot> {
@@ -742,31 +1069,346 @@ impl<'a> PlanBuilder<'a> {
         }
     }
 
-    fn project_shared_skills(&mut self, snapshot: &HostSnapshot) {
-        let targets = [
-            (
-                HarnessId::Claude,
-                join_plan_path(&self.paths.home, ".claude/skills"),
-            ),
-            (
-                HarnessId::Antigravity,
-                join_plan_path(&self.paths.home, ".gemini/config/skills"),
-            ),
-        ];
-
-        for (harness, skills_dir) in targets {
-            let Some(hs) = find_harness(snapshot, harness) else {
+    fn project_files(&mut self, profile: &ResolvedProfile) {
+        for file in profile.files.values() {
+            let is_repo_scoped = file.provenance.winning_layer.is_repo_scoped();
+            let Some(src) = anchor_plan_path(
+                &file.source,
+                self.paths.repo_root.as_deref(),
+                is_repo_scoped,
+            ) else {
+                self.skips.push(PlanSkip {
+                    dst: normalize_plan_path(&file.target),
+                    reason: format!(
+                        "file '{}' source '{}' cannot be anchored to an absolute path",
+                        file.id, file.source
+                    ),
+                });
                 continue;
             };
-            if !hs.detected {
+            let Some(dst) = anchor_plan_path(
+                &file.target,
+                self.paths.repo_root.as_deref(),
+                is_repo_scoped,
+            ) else {
+                self.skips.push(PlanSkip {
+                    dst: normalize_plan_path(&file.target),
+                    reason: format!(
+                        "file '{}' target '{}' cannot be anchored to an absolute path",
+                        file.id, file.target
+                    ),
+                });
+                continue;
+            };
+            if !self.check_path_allowed(&dst) {
                 continue;
             }
-            for skill in &snapshot.shared_skills {
-                if RESERVED_SKILL_DIRS.contains(&skill.name.as_str()) || skill.name.starts_with('.')
-                {
+            self.desired_paths.insert(dst.clone());
+            if is_repo_scoped && let Some(root) = self.paths.repo_root.as_deref() {
+                self.repo_scopes
+                    .insert(dst.clone(), normalize_plan_path(root));
+            }
+            let op = match file.mode {
+                ProjectionMode::Symlink => PlanOp::EnsureSymlink {
+                    dst: dst.clone(),
+                    src,
+                    harness: None,
+                    reason: format!("file '{}' symlink projection", file.id),
+                },
+                ProjectionMode::SeedOnce => PlanOp::SeedOnceFile {
+                    dst: dst.clone(),
+                    src,
+                    harness: None,
+                    reason: format!("file '{}' seed-once projection", file.id),
+                },
+            };
+            self.path_ops.insert(dst, op);
+        }
+    }
+
+    fn project_agents(&mut self, profile: &ResolvedProfile, snapshot: &HostSnapshot) {
+        const PORTABLE_AGENT_HARNESSES: [HarnessId; 3] =
+            [HarnessId::Claude, HarnessId::Codex, HarnessId::OpenCode];
+
+        for agent in profile.agents.values() {
+            let is_repo_scoped = agent.provenance.winning_layer.is_repo_scoped();
+            let targets: BTreeSet<HarnessId> = if agent.harnesses.is_empty() {
+                PORTABLE_AGENT_HARNESSES
+                    .into_iter()
+                    .filter(|h| find_harness(snapshot, *h).is_some_and(|hs| hs.detected))
+                    .collect()
+            } else {
+                agent.harnesses.iter().copied().collect()
+            };
+
+            for harness in targets {
+                let Some(dst) = self
+                    .paths
+                    .agent_file_path(harness, &agent.id, is_repo_scoped)
+                else {
+                    self.skips.push(PlanSkip {
+                        dst: format!("{}:agent:{}", harness.as_str(), agent.id),
+                        reason: format!(
+                            "subagent projection not supported for {}",
+                            harness.display_name()
+                        ),
+                    });
+                    continue;
+                };
+                if !self.check_path_allowed(&dst) {
                     continue;
                 }
-                let dst = join_plan_path(&skills_dir, &skill.name);
+                let op = if let Some(raw_src) = &agent.source {
+                    let Some(src) =
+                        anchor_plan_path(raw_src, self.paths.repo_root.as_deref(), is_repo_scoped)
+                    else {
+                        self.skips.push(PlanSkip {
+                            dst,
+                            reason: format!(
+                                "agent '{}' source '{raw_src}' cannot be anchored to an absolute path",
+                                agent.id
+                            ),
+                        });
+                        continue;
+                    };
+                    match agent.mode {
+                        ProjectionMode::Symlink => PlanOp::EnsureSymlink {
+                            dst: dst.clone(),
+                            src,
+                            harness: Some(harness),
+                            reason: format!("agent '{}' for {}", agent.id, harness.as_str()),
+                        },
+                        ProjectionMode::SeedOnce => PlanOp::SeedOnceFile {
+                            dst: dst.clone(),
+                            src,
+                            harness: Some(harness),
+                            reason: format!(
+                                "seed-once agent '{}' for {}",
+                                agent.id,
+                                harness.as_str()
+                            ),
+                        },
+                    }
+                } else {
+                    let content = match render_portable_agent(harness, agent) {
+                        Ok(rendered) => rendered,
+                        Err(reason) => {
+                            self.skips.push(PlanSkip { dst, reason });
+                            continue;
+                        }
+                    };
+                    PlanOp::WriteManagedFile {
+                        dst: dst.clone(),
+                        content,
+                        content_sha256: String::new(),
+                        harness: Some(harness),
+                        reason: format!("portable agent '{}' for {}", agent.id, harness.as_str()),
+                    }
+                };
+                self.desired_paths.insert(dst.clone());
+                if is_repo_scoped && let Some(root) = self.paths.repo_root.as_deref() {
+                    self.repo_scopes
+                        .insert(dst.clone(), normalize_plan_path(root));
+                }
+                self.path_ops.insert(dst, op);
+            }
+        }
+    }
+
+    fn collect_effective_skills(
+        &mut self,
+        snapshot: &HostSnapshot,
+        ledger: &OwnershipLedger,
+        materialized_skills: &[MaterializedSkill],
+    ) -> BTreeMap<(Option<String>, String), EffectiveSkill> {
+        let mut effective = BTreeMap::new();
+        for skill in materialized_skills {
+            if let Some(entry) = self.materialize_one_skill(skill) {
+                let key = (entry.repo_root.clone(), entry.name.clone());
+                effective.insert(key, entry);
+            }
+        }
+        for skill in &snapshot.shared_skills {
+            let key = (None, skill.name.clone());
+            if RESERVED_SKILL_DIRS.contains(&skill.name.as_str())
+                || skill.name.starts_with('.')
+                || effective.contains_key(&key)
+            {
+                continue;
+            }
+            let expanded = expand_home_placeholder(&skill.canonical_path, &self.paths.home);
+            let Some(raw_shared_path) =
+                anchor_plan_path(&expanded, self.paths.repo_root.as_deref(), true)
+            else {
+                self.skips.push(PlanSkip {
+                    dst: expanded,
+                    reason: format!(
+                        "skill '{}' source '{}' cannot be anchored to an absolute path",
+                        skill.name, skill.canonical_path
+                    ),
+                });
+                continue;
+            };
+            let shared_path = resolve_parent_via_aliases(&raw_shared_path, self.paths);
+            // A shared skill link previously owned by Instep that is no longer declared in
+            // `materialized_skills` is being removed; do not treat it as a surviving unmanaged
+            // skill or keep its mirrors/sidecar desired.
+            if ledger
+                .managed_paths
+                .contains_key(&normalize_plan_path(&raw_shared_path))
+                || ledger
+                    .managed_paths
+                    .contains_key(&normalize_plan_path(&shared_path))
+            {
+                continue;
+            }
+            effective.insert(
+                key,
+                EffectiveSkill {
+                    name: skill.name.clone(),
+                    source_path: shared_path.clone(),
+                    shared_path,
+                    manual_only: skill.manual_only,
+                    has_codex_manual_policy: skill.has_codex_manual_policy,
+                    mutability: SkillMutability::Mutable,
+                    harnesses: Vec::new(),
+                    repo_root: None,
+                },
+            );
+        }
+        effective
+    }
+
+    fn materialize_one_skill(&mut self, skill: &MaterializedSkill) -> Option<EffectiveSkill> {
+        if RESERVED_SKILL_DIRS.contains(&skill.name.as_str()) || skill.name.starts_with('.') {
+            return None;
+        }
+        let is_repo_scoped = skill.repo_root.is_some();
+        let repo_anchor = skill
+            .repo_root
+            .as_deref()
+            .or(self.paths.repo_root.as_deref());
+        let Some(src) = anchor_plan_path(&skill.source_path, repo_anchor, is_repo_scoped) else {
+            self.skips.push(PlanSkip {
+                dst: skill.source_path.clone(),
+                reason: format!(
+                    "skill '{}' source '{}' cannot be anchored to an absolute path",
+                    skill.name, skill.source_path
+                ),
+            });
+            return None;
+        };
+        let raw_target_dir = if let Some(target_dir) = &skill.target {
+            target_dir.clone()
+        } else if let Some(repo) = skill.repo_root.as_deref() {
+            join_plan_path(repo, ".agents/skills")
+        } else {
+            join_plan_path(&self.paths.home, ".agents/skills")
+        };
+        let Some(anchored_dir) = anchor_plan_path(&raw_target_dir, repo_anchor, is_repo_scoped)
+        else {
+            self.skips.push(PlanSkip {
+                dst: join_plan_path(&raw_target_dir, &skill.name),
+                reason: format!(
+                    "skill '{}' destination cannot be anchored to an absolute path",
+                    skill.name
+                ),
+            });
+            return None;
+        };
+        let resolved_dir = self.paths.resolve_skills_dir(&anchored_dir);
+        let shared_dst = join_plan_path(&resolved_dir, &skill.name);
+        if !self.check_path_allowed(&shared_dst) {
+            return None;
+        }
+        let resolved_src = resolve_parent_via_aliases(&src, self.paths);
+        if shared_dst != src && shared_dst != resolved_src {
+            self.desired_paths.insert(shared_dst.clone());
+            if let Some(repo) = &skill.repo_root {
+                self.repo_scopes
+                    .insert(shared_dst.clone(), normalize_plan_path(repo));
+            }
+            self.path_ops.insert(
+                shared_dst.clone(),
+                PlanOp::EnsureSymlink {
+                    dst: shared_dst.clone(),
+                    src: src.clone(),
+                    harness: None,
+                    reason: format!("materialize skill '{}' into shared skills", skill.name),
+                },
+            );
+        }
+        Some(EffectiveSkill {
+            name: skill.name.clone(),
+            source_path: src,
+            shared_path: shared_dst,
+            manual_only: skill.manual_only,
+            has_codex_manual_policy: skill.has_codex_manual_policy,
+            mutability: if skill.immutable_source {
+                SkillMutability::ImmutableStore
+            } else {
+                SkillMutability::Mutable
+            },
+            harnesses: skill.harnesses.clone(),
+            repo_root: skill.repo_root.clone(),
+        })
+    }
+
+    fn project_shared_skills(
+        &mut self,
+        snapshot: &HostSnapshot,
+        ledger: &OwnershipLedger,
+        effective_skills: &BTreeMap<(Option<String>, String), EffectiveSkill>,
+    ) {
+        let global_targets = [
+            (HarnessId::Claude, self.paths.claude_skills_root()),
+            (HarnessId::Antigravity, self.paths.antigravity_skills_root()),
+        ];
+
+        for skill in effective_skills.values() {
+            if let Some(repo) = skill.repo_root.as_deref() {
+                if !skill.harnesses.is_empty() && !skill.harnesses.contains(&HarnessId::Claude) {
+                    continue;
+                }
+                if find_harness(snapshot, HarnessId::Claude).is_none_or(|hs| !hs.detected) {
+                    continue;
+                }
+                let dst = join_plan_path(&self.paths.repo_claude_skills_root(repo), &skill.name);
+                if dst == skill.shared_path {
+                    continue;
+                }
+                if !is_absolute_plan_path(&dst) || !self.check_path_allowed(&dst) {
+                    continue;
+                }
+                self.desired_paths.insert(dst.clone());
+                self.repo_scopes
+                    .insert(dst.clone(), normalize_plan_path(repo));
+                self.path_ops.insert(
+                    dst.clone(),
+                    PlanOp::EnsureSymlink {
+                        dst,
+                        src: skill.shared_path.clone(),
+                        harness: Some(HarnessId::Claude),
+                        reason: format!("project repo skill '{}' for claude", skill.name),
+                    },
+                );
+                continue;
+            }
+
+            for (harness, skills_dir) in &global_targets {
+                if !skill.harnesses.is_empty() && !skill.harnesses.contains(harness) {
+                    continue;
+                }
+                let Some(hs) = find_harness(snapshot, *harness) else {
+                    continue;
+                };
+                if !hs.detected {
+                    continue;
+                }
+                let dst = join_plan_path(skills_dir, &skill.name);
+                if dst == skill.shared_path {
+                    continue;
+                }
                 if !is_absolute_plan_path(&dst) {
                     self.skips.push(PlanSkip {
                         dst,
@@ -778,27 +1420,17 @@ impl<'a> PlanBuilder<'a> {
                     continue;
                 }
                 self.desired_paths.insert(dst.clone());
+                let already_managed = ledger
+                    .managed_paths
+                    .contains_key(&normalize_plan_path(&dst));
                 let broken = hs.broken_skill_links.iter().any(|b| b == &skill.name);
-                if !hs.dedicated_skills.contains(&skill.name) || broken {
-                    let expanded = expand_home_placeholder(&skill.canonical_path, &self.paths.home);
-                    let Some(src) =
-                        anchor_plan_path(&expanded, self.paths.repo_root.as_deref(), true)
-                    else {
-                        self.skips.push(PlanSkip {
-                            dst,
-                            reason: format!(
-                                "skill '{}' source '{}' cannot be anchored to an absolute path",
-                                skill.name, skill.canonical_path
-                            ),
-                        });
-                        continue;
-                    };
+                if already_managed || !hs.dedicated_skills.contains(&skill.name) || broken {
                     self.path_ops.insert(
                         dst.clone(),
                         PlanOp::EnsureSymlink {
                             dst,
-                            src,
-                            harness: Some(harness),
+                            src: skill.shared_path.clone(),
+                            harness: Some(*harness),
                             reason: format!(
                                 "project shared skill '{}' for {}",
                                 skill.name,
@@ -811,33 +1443,52 @@ impl<'a> PlanBuilder<'a> {
         }
     }
 
-    fn project_codex_sidecars(&mut self, snapshot: &HostSnapshot) {
+    fn project_codex_sidecars(
+        &mut self,
+        snapshot: &HostSnapshot,
+        effective_skills: &BTreeMap<(Option<String>, String), EffectiveSkill>,
+    ) {
         let codex_detected = find_harness(snapshot, HarnessId::Codex).is_some_and(|hs| hs.detected);
         if !codex_detected {
             return;
         }
-        for skill in &snapshot.shared_skills {
+        let shared_global_prefix = self.paths.shared_skills_root();
+        for skill in effective_skills.values() {
             if !skill.manual_only {
                 continue;
             }
-            let expanded = expand_home_placeholder(&skill.canonical_path, &self.paths.home);
-            let Some(skill_dir) =
-                anchor_plan_path(&expanded, self.paths.repo_root.as_deref(), true)
-            else {
+            let in_codex_shared_dir = skill.shared_path
+                == join_plan_path(&shared_global_prefix, &skill.name)
+                || skill.repo_root.as_deref().is_some_and(|repo| {
+                    skill.shared_path
+                        == join_plan_path(&self.paths.repo_shared_skills_root(repo), &skill.name)
+                });
+            if !in_codex_shared_dir
+                && !skill.harnesses.is_empty()
+                && !skill.harnesses.contains(&HarnessId::Codex)
+            {
+                continue;
+            }
+            let dst = join_plan_path(&skill.source_path, "agents/openai.yaml");
+            if !self.check_path_allowed(&dst) {
+                continue;
+            }
+            if skill.mutability == SkillMutability::ImmutableStore && !skill.has_codex_manual_policy
+            {
                 self.skips.push(PlanSkip {
-                    dst: expanded,
+                    dst,
                     reason: format!(
-                        "manual skill '{}' path cannot be anchored to an absolute path",
+                        "manual skill '{}' comes from an immutable content-addressed store; sidecar requires overlay",
                         skill.name
                     ),
                 });
                 continue;
-            };
-            let dst = join_plan_path(&skill_dir, "agents/openai.yaml");
-            if !self.check_path_allowed(&dst) {
-                continue;
             }
             self.desired_paths.insert(dst.clone());
+            if let Some(repo) = &skill.repo_root {
+                self.repo_scopes
+                    .insert(dst.clone(), normalize_plan_path(repo));
+            }
             if !skill.has_codex_manual_policy {
                 self.path_ops.insert(
                     dst.clone(),
@@ -972,6 +1623,10 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn prune_unowned_paths(&mut self, ledger: &OwnershipLedger, active_repo: Option<&str>) {
+        // Group candidate prunes by alias-resolved path so merging two previously separate
+        // skills directories (e.g. `.agents/skills` and `.claude/skills`) emits a single
+        // physical removal while the WAL drops all aliased ledger keys in one transaction.
+        let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (raw_dst, owned) in &ledger.managed_paths {
             if let Some(owner_repo) = owned.repo_root.as_deref().map(normalize_plan_path)
                 && active_repo != Some(owner_repo.as_str())
@@ -986,14 +1641,26 @@ impl<'a> PlanBuilder<'a> {
                 });
                 continue;
             }
-            if self.desired_paths.contains(&dst) {
+            let resolved_dst = resolve_parent_via_aliases(&dst, self.paths);
+            if self.desired_paths.contains(&dst) || self.desired_paths.contains(&resolved_dst) {
                 continue;
             }
             if !self.check_path_allowed(&dst) {
                 continue;
             }
+            grouped.entry(resolved_dst).or_default().push(dst);
+        }
+        for (resolved_dst, mut candidates) in grouped {
+            candidates.sort();
+            let chosen = if candidates.iter().any(|c| c == &resolved_dst) {
+                resolved_dst
+            } else if let Some(first) = candidates.into_iter().next() {
+                first
+            } else {
+                continue;
+            };
             self.ops.push(PlanOp::RemoveManagedPath {
-                dst,
+                dst: chosen,
                 reason: "managed path is no longer declared by profile or shared skills".to_owned(),
             });
         }
@@ -1116,10 +1783,26 @@ pub fn build_plan(
     ledger: &OwnershipLedger,
     paths: &PlanPaths,
 ) -> ProjectionPlan {
+    build_plan_with_skills(profile, snapshot, ledger, paths, &[])
+}
+
+/// Purely compute the deterministic projection plan including explicit [`MaterializedSkill`]
+/// entries resolved from `[[skills]]` declarations in `profile`.
+#[must_use]
+pub fn build_plan_with_skills(
+    profile: &ResolvedProfile,
+    snapshot: &HostSnapshot,
+    ledger: &OwnershipLedger,
+    paths: &PlanPaths,
+    materialized_skills: &[MaterializedSkill],
+) -> ProjectionPlan {
     let mut builder = PlanBuilder::new(profile, paths);
     builder.project_instructions(profile);
-    builder.project_shared_skills(snapshot);
-    builder.project_codex_sidecars(snapshot);
+    builder.project_files(profile);
+    builder.project_agents(profile, snapshot);
+    let effective_skills = builder.collect_effective_skills(snapshot, ledger, materialized_skills);
+    builder.project_shared_skills(snapshot, ledger, &effective_skills);
+    builder.project_codex_sidecars(snapshot, &effective_skills);
     builder.project_mcp(profile, snapshot);
     builder.project_compat(profile);
     builder.prune_unowned_removed(ledger);

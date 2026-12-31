@@ -146,6 +146,8 @@ impl fmt::Display for ProjectionMode {
 #[serde(rename_all = "kebab-case")]
 pub enum ResourceKind {
     Instruction,
+    File,
+    Agent,
     Skill,
     Mcp,
     Compat,
@@ -158,6 +160,8 @@ impl ResourceKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Instruction => "instruction",
+            Self::File => "file",
+            Self::Agent => "agent",
             Self::Skill => "skill",
             Self::Mcp => "mcp",
             Self::Compat => "compat",
@@ -642,6 +646,8 @@ fn scan_bin_tokens(input: &str, out: &mut BTreeSet<String>) {
 
 fn collect_bins_from_rules(
     instructions: &BTreeMap<String, InstructionRule>,
+    files: &[FileRule],
+    agents: &BTreeMap<String, AgentSpec>,
     skills: &[SkillSourceSpec],
     mcp: &BTreeMap<String, McpServerSpec>,
     hands_off: &[String],
@@ -653,11 +659,27 @@ fn collect_bins_from_rules(
             scan_bin_tokens(target, out);
         }
     }
+    for rule in files {
+        scan_bin_tokens(&rule.source, out);
+        scan_bin_tokens(&rule.target, out);
+    }
+    for spec in agents.values() {
+        if let Some(src) = &spec.source {
+            scan_bin_tokens(src, out);
+        }
+    }
     for spec in skills {
         match &spec.source {
-            SkillOrigin::Git { url, git_ref } => {
+            SkillOrigin::Git {
+                url,
+                git_ref,
+                subpath,
+            } => {
                 scan_bin_tokens(url, out);
                 scan_bin_tokens(git_ref, out);
+                if let Some(sub) = subpath {
+                    scan_bin_tokens(sub, out);
+                }
             }
             SkillOrigin::Local { path } => scan_bin_tokens(path, out),
         }
@@ -686,10 +708,20 @@ fn collect_bins_from_rules(
 pub fn collect_referenced_bins(manifests: &[&ManifestFile]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for m in manifests {
-        collect_bins_from_rules(&m.instructions, &m.skills, &m.mcp, &m.hands_off, &mut out);
+        collect_bins_from_rules(
+            &m.instructions,
+            &m.files,
+            &m.agents,
+            &m.skills,
+            &m.mcp,
+            &m.hands_off,
+            &mut out,
+        );
         for ov in &m.overlays {
             collect_bins_from_rules(
                 &ov.instructions,
+                &ov.files,
+                &ov.agents,
                 &ov.skills,
                 &ov.mcp,
                 &ov.hands_off,
@@ -717,6 +749,62 @@ pub struct InstructionRule {
     pub local_only: bool,
 }
 
+/// Managed file projection rule (`[[files]]`) for supporting docs, rules, templates, or scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileRule {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub mode: ProjectionMode,
+    #[serde(default)]
+    pub when: Option<Predicate>,
+    #[serde(default)]
+    pub local_only: bool,
+}
+
+/// Per-harness model and execution overrides for a portable `[agents.<id>]` definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentModelOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<String>,
+}
+
+/// Subagent / custom agent definition (`[agents.<id>]`).
+///
+/// Either links a native file directly (`source`) or renders a portable definition
+/// (`description` + `instructions`) into each target client's native subagent format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<HarnessId, AgentModelOverride>,
+    #[serde(default)]
+    pub mode: ProjectionMode,
+    #[serde(default)]
+    pub when: Option<Predicate>,
+    #[serde(default)]
+    pub local_only: bool,
+}
+
 /// Origin of a skill collection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -725,6 +813,8 @@ pub enum SkillOrigin {
         url: String,
         #[serde(rename = "ref", alias = "git_ref")]
         git_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subpath: Option<String>,
     },
     Local {
         path: String,
@@ -739,6 +829,8 @@ pub struct SkillSourceSpec {
     pub source: SkillOrigin,
     #[serde(default)]
     pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     #[serde(default)]
     pub rename: BTreeMap<String, String>,
     #[serde(default)]
@@ -832,6 +924,10 @@ pub struct OverlayBlock {
     #[serde(default)]
     pub instructions: BTreeMap<String, InstructionRule>,
     #[serde(default)]
+    pub files: Vec<FileRule>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentSpec>,
+    #[serde(default)]
     pub skills: Vec<SkillSourceSpec>,
     #[serde(default)]
     pub mcp: BTreeMap<String, McpServerSpec>,
@@ -850,6 +946,10 @@ pub struct ManifestFile {
     pub local_only: bool,
     #[serde(default)]
     pub instructions: BTreeMap<String, InstructionRule>,
+    #[serde(default)]
+    pub files: Vec<FileRule>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentSpec>,
     #[serde(default)]
     pub skills: Vec<SkillSourceSpec>,
     #[serde(default)]
@@ -979,12 +1079,75 @@ impl ResolvedInstruction {
     }
 }
 
+/// Resolved managed file projection entry with expanded paths and provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedFile {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub mode: ProjectionMode,
+    pub provenance: LayerProvenance,
+}
+
+impl ResolvedFile {
+    fn summary(&self) -> String {
+        format!(
+            "source={} target={} mode={}",
+            self.source, self.target, self.mode
+        )
+    }
+}
+
+/// Resolved subagent projection entry (either direct file link or portable definition).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedAgent {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<HarnessId, AgentModelOverride>,
+    pub mode: ProjectionMode,
+    pub provenance: LayerProvenance,
+}
+
+impl ResolvedAgent {
+    fn summary(&self) -> String {
+        let harnesses = self
+            .harnesses
+            .iter()
+            .map(|h| h.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(src) = &self.source {
+            format!("source={src} mode={} harnesses=[{harnesses}]", self.mode)
+        } else {
+            let desc = self.description.as_deref().unwrap_or("");
+            format!(
+                "portable read_only={} harnesses=[{harnesses}] desc={desc}",
+                self.read_only
+            )
+        }
+    }
+}
+
 /// Resolved skill source entry with expanded paths and provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ResolvedSkillSource {
     pub id: String,
     pub source: SkillOrigin,
     pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     pub rename: BTreeMap<String, String>,
     pub harnesses: Vec<HarnessId>,
     pub target: Option<String>,
@@ -994,7 +1157,14 @@ pub struct ResolvedSkillSource {
 impl ResolvedSkillSource {
     fn summary(&self) -> String {
         let origin = match &self.source {
-            SkillOrigin::Git { url, git_ref } => format!("git:{url}@{git_ref}"),
+            SkillOrigin::Git {
+                url,
+                git_ref,
+                subpath,
+            } => match subpath {
+                Some(sub) => format!("git:{url}@{git_ref}:{sub}"),
+                None => format!("git:{url}@{git_ref}"),
+            },
             SkillOrigin::Local { path } => format!("local:{path}"),
         };
         let harnesses = self
@@ -1009,6 +1179,9 @@ impl ResolvedSkillSource {
         }
         if !self.include.is_empty() {
             parts.push(format!("include=[{}]", self.include.join(", ")));
+        }
+        if !self.exclude.is_empty() {
+            parts.push(format!("exclude=[{}]", self.exclude.join(", ")));
         }
         if let Some(target) = &self.target {
             parts.push(format!("target={target}"));
@@ -1088,6 +1261,10 @@ pub struct ResolvedProfile {
     pub schema: String,
     pub layers_loaded: Vec<LoadedLayer>,
     pub instructions: BTreeMap<String, ResolvedInstruction>,
+    #[serde(default)]
+    pub files: BTreeMap<String, ResolvedFile>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, ResolvedAgent>,
     pub skills: BTreeMap<String, ResolvedSkillSource>,
     pub mcp: BTreeMap<String, ResolvedMcpServer>,
     pub compat: BTreeMap<HarnessId, BTreeMap<String, ResolvedCompatFlag>>,
@@ -1110,6 +1287,28 @@ impl ResolvedProfile {
 
         let instructions = self
             .instructions
+            .iter()
+            .filter(|(_, v)| v.provenance.taint == Taint::Tracked)
+            .map(|(k, v)| {
+                let mut cloned = v.clone();
+                cloned.provenance = v.provenance.strip_local_shadowed();
+                (k.clone(), cloned)
+            })
+            .collect();
+
+        let files = self
+            .files
+            .iter()
+            .filter(|(_, v)| v.provenance.taint == Taint::Tracked)
+            .map(|(k, v)| {
+                let mut cloned = v.clone();
+                cloned.provenance = v.provenance.strip_local_shadowed();
+                (k.clone(), cloned)
+            })
+            .collect();
+
+        let agents = self
+            .agents
             .iter()
             .filter(|(_, v)| v.provenance.taint == Taint::Tracked)
             .map(|(k, v)| {
@@ -1178,6 +1377,8 @@ impl ResolvedProfile {
             schema: self.schema.clone(),
             layers_loaded,
             instructions,
+            files,
+            agents,
             skills,
             mcp,
             compat,
@@ -1219,6 +1420,8 @@ struct LayerChunk<'a> {
     base_taint: Taint,
     when: Option<&'a Predicate>,
     instructions: &'a BTreeMap<String, InstructionRule>,
+    files: &'a [FileRule],
+    agents: &'a BTreeMap<String, AgentSpec>,
     skills: &'a [SkillSourceSpec],
     mcp: &'a BTreeMap<String, McpServerSpec>,
     compat: &'a BTreeMap<HarnessId, BTreeMap<String, CompatSpec>>,
@@ -1238,6 +1441,8 @@ struct ResolverState<'a> {
     vars: &'a InterpolationVars,
     layers_loaded: Vec<LoadedLayer>,
     instructions: BTreeMap<String, ResolvedInstruction>,
+    files: BTreeMap<String, ResolvedFile>,
+    agents: BTreeMap<String, ResolvedAgent>,
     skills: BTreeMap<String, ResolvedSkillSource>,
     mcp: BTreeMap<String, ResolvedMcpServer>,
     compat: BTreeMap<HarnessId, BTreeMap<String, ResolvedCompatFlag>>,
@@ -1298,6 +1503,8 @@ fn validate_and_push_overlays<'a>(
             base_taint: file_taint.join(ov_taint),
             when: ov.when.as_ref(),
             instructions: &ov.instructions,
+            files: &ov.files,
+            agents: &ov.agents,
             skills: &ov.skills,
             mcp: &ov.mcp,
             compat: &ov.compat,
@@ -1344,6 +1551,8 @@ fn flatten_and_validate_inputs(
             base_taint: file_taint,
             when: None,
             instructions: &m.instructions,
+            files: &m.files,
+            agents: &m.agents,
             skills: &m.skills,
             mcp: &m.mcp,
             compat: &m.compat,
@@ -1374,6 +1583,8 @@ pub fn resolve_layers(
         vars,
         layers_loaded: Vec::new(),
         instructions: BTreeMap::new(),
+        files: BTreeMap::new(),
+        agents: BTreeMap::new(),
         skills: BTreeMap::new(),
         mcp: BTreeMap::new(),
         compat: BTreeMap::new(),
@@ -1393,6 +1604,8 @@ pub fn resolve_layers(
         schema: MANIFEST_SCHEMA_V1.to_owned(),
         layers_loaded: state.layers_loaded,
         instructions: state.instructions,
+        files: state.files,
+        agents: state.agents,
         skills: state.skills,
         mcp: state.mcp,
         compat: state.compat,
@@ -1462,6 +1675,12 @@ impl ResolverState<'_> {
         for (id, rule) in chunk.instructions {
             self.apply_instruction(chunk, id, rule)?;
         }
+        for rule in chunk.files {
+            self.apply_file(chunk, rule)?;
+        }
+        for (id, spec) in chunk.agents {
+            self.apply_agent(chunk, id, spec)?;
+        }
         for spec in chunk.skills {
             self.apply_skill(chunk, spec)?;
         }
@@ -1487,6 +1706,14 @@ impl ResolverState<'_> {
         for (id, rule) in chunk.instructions {
             let taint = self.validate_skipped_instruction(chunk, rule)?;
             self.push_skipped(ResourceKind::Instruction, id, chunk, taint, reason);
+        }
+        for rule in chunk.files {
+            let taint = self.validate_skipped_file(chunk, rule)?;
+            self.push_skipped(ResourceKind::File, &rule.id, chunk, taint, reason);
+        }
+        for (id, spec) in chunk.agents {
+            let taint = self.validate_skipped_agent(chunk, spec)?;
+            self.push_skipped(ResourceKind::Agent, id, chunk, taint, reason);
         }
         for spec in chunk.skills {
             let taint = self.validate_skipped_skill(chunk, spec)?;
@@ -1598,6 +1825,34 @@ impl ResolverState<'_> {
         Ok(taint)
     }
 
+    fn validate_skipped_file(
+        &self,
+        chunk: &LayerChunk<'_>,
+        rule: &FileRule,
+    ) -> Result<Taint, ManifestError> {
+        let mut taint = self.check_rule_taint(chunk, rule.local_only)?;
+        if self.check_static_tokens(chunk, &rule.source)?
+            || self.check_static_tokens(chunk, &rule.target)?
+        {
+            taint = taint.join(Taint::LocalOnly);
+        }
+        Ok(taint)
+    }
+
+    fn validate_skipped_agent(
+        &self,
+        chunk: &LayerChunk<'_>,
+        spec: &AgentSpec,
+    ) -> Result<Taint, ManifestError> {
+        let mut taint = self.check_rule_taint(chunk, spec.local_only)?;
+        if let Some(src) = &spec.source
+            && self.check_static_tokens(chunk, src)?
+        {
+            taint = taint.join(Taint::LocalOnly);
+        }
+        Ok(taint)
+    }
+
     fn validate_skipped_skill(
         &self,
         chunk: &LayerChunk<'_>,
@@ -1605,9 +1860,18 @@ impl ResolverState<'_> {
     ) -> Result<Taint, ManifestError> {
         let mut taint = self.check_rule_taint(chunk, spec.local_only)?;
         match &spec.source {
-            SkillOrigin::Git { url, git_ref } => {
+            SkillOrigin::Git {
+                url,
+                git_ref,
+                subpath,
+            } => {
+                let sub_local = match subpath {
+                    Some(sub) => self.check_static_tokens(chunk, sub)?,
+                    None => false,
+                };
                 if self.check_static_tokens(chunk, url)?
                     || self.check_static_tokens(chunk, git_ref)?
+                    || sub_local
                 {
                     taint = taint.join(Taint::LocalOnly);
                 }
@@ -1736,6 +2000,233 @@ impl ResolverState<'_> {
         Ok(())
     }
 
+    fn apply_file(&mut self, chunk: &LayerChunk<'_>, rule: &FileRule) -> Result<(), ManifestError> {
+        if rule.id.trim().is_empty() {
+            return Err(ManifestError::InvalidRule {
+                label: chunk.source_label.clone(),
+                resource: "<empty-file-id>".to_owned(),
+                detail: "file rule id must not be empty".to_owned(),
+            });
+        }
+        if let Some(pred) = &rule.when
+            && !pred.matches(self.facts)
+        {
+            let taint = self.validate_skipped_file(chunk, rule)?;
+            let reason = format!("rule predicate not met: {}", pred.describe());
+            self.push_skipped(ResourceKind::File, &rule.id, chunk, taint, &reason);
+            return Ok(());
+        }
+
+        let mut taint = self.check_rule_taint(chunk, rule.local_only)?;
+        let (source, src_local) = self.expand_for_chunk(chunk, &rule.source)?;
+        let (target, dst_local) = self.expand_for_chunk(chunk, &rule.target)?;
+        taint = taint.join(taint_from_bool(src_local || dst_local));
+
+        self.enforce_local_only_repo_barrier(chunk, taint, &rule.id, &target)?;
+        self.enforce_repo_sandbox(chunk, &rule.id, &source)?;
+        self.enforce_repo_sandbox(chunk, &rule.id, &target)?;
+
+        let canon_source = canonicalize_lexical_path(&source);
+        if taint == Taint::LocalOnly {
+            self.local_only_sources.insert(canon_source);
+        } else {
+            self.tracked_sources.push(TrackedSourceRef {
+                layer: chunk.layer,
+                source_label: chunk.source_label.clone(),
+                resource: format!("file:{}", rule.id),
+                canonical_source: canon_source,
+                display_source: source.clone(),
+            });
+        }
+
+        let shadowed = self
+            .files
+            .get(&rule.id)
+            .map_or_default(|prev| append_shadowed(&prev.provenance, prev.summary(), prev));
+
+        self.files.insert(
+            rule.id.clone(),
+            ResolvedFile {
+                id: rule.id.clone(),
+                source,
+                target,
+                mode: rule.mode,
+                provenance: LayerProvenance {
+                    winning_layer: chunk.layer,
+                    source_label: chunk.source_label.clone(),
+                    taint,
+                    shadowed,
+                },
+            },
+        );
+        Ok(())
+    }
+
+    fn resolve_agent_source(
+        &mut self,
+        chunk: &LayerChunk<'_>,
+        id: &str,
+        spec: &AgentSpec,
+        taint: &mut Taint,
+    ) -> Result<Option<String>, ManifestError> {
+        let resource = format!("agent:{id}");
+        match (&spec.source, &spec.instructions) {
+            (Some(raw_src), None) => {
+                if spec.harnesses.is_empty() {
+                    return Err(ManifestError::InvalidRule {
+                        label: chunk.source_label.clone(),
+                        resource,
+                        detail: "direct-source agent must specify at least one target harness"
+                            .to_owned(),
+                    });
+                }
+                let (expanded, src_local) = self.expand_for_chunk(chunk, raw_src)?;
+                *taint = taint.join(taint_from_bool(src_local));
+                self.enforce_repo_sandbox(chunk, &resource, &expanded)?;
+                let canon_source = canonicalize_lexical_path(&expanded);
+                if *taint == Taint::LocalOnly {
+                    self.local_only_sources.insert(canon_source);
+                } else {
+                    self.tracked_sources.push(TrackedSourceRef {
+                        layer: chunk.layer,
+                        source_label: chunk.source_label.clone(),
+                        resource,
+                        canonical_source: canon_source,
+                        display_source: expanded.clone(),
+                    });
+                }
+                Ok(Some(expanded))
+            }
+            (None, Some(instructions)) => {
+                let desc_ok = spec
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| !d.trim().is_empty());
+                if !desc_ok || instructions.trim().is_empty() {
+                    return Err(ManifestError::InvalidRule {
+                        label: chunk.source_label.clone(),
+                        resource,
+                        detail: "portable agent requires non-empty description and instructions"
+                            .to_owned(),
+                    });
+                }
+                Ok(None)
+            }
+            (Some(_), Some(_)) => Err(ManifestError::InvalidRule {
+                label: chunk.source_label.clone(),
+                resource,
+                detail: "agent cannot specify both 'source' and portable 'instructions'".to_owned(),
+            }),
+            (None, None) => Err(ManifestError::InvalidRule {
+                label: chunk.source_label.clone(),
+                resource,
+                detail: "agent must specify either 'source' or portable 'instructions'".to_owned(),
+            }),
+        }
+    }
+
+    fn apply_agent(
+        &mut self,
+        chunk: &LayerChunk<'_>,
+        id: &str,
+        spec: &AgentSpec,
+    ) -> Result<(), ManifestError> {
+        if !is_valid_agent_id(id) {
+            return Err(ManifestError::InvalidRule {
+                label: chunk.source_label.clone(),
+                resource: id.to_owned(),
+                detail: "agent id must contain only ASCII letters, digits, '-' or '_'".to_owned(),
+            });
+        }
+        if let Some(pred) = &spec.when
+            && !pred.matches(self.facts)
+        {
+            let taint = self.validate_skipped_agent(chunk, spec)?;
+            let reason = format!("rule predicate not met: {}", pred.describe());
+            self.push_skipped(ResourceKind::Agent, id, chunk, taint, &reason);
+            return Ok(());
+        }
+
+        let mut taint = self.check_rule_taint(chunk, spec.local_only)?;
+        let resolved_source = self.resolve_agent_source(chunk, id, spec, &mut taint)?;
+
+        if chunk.repo_sandboxed && self.vars.repo_root.is_none() {
+            return Err(ManifestError::RepoSandboxViolation {
+                label: chunk.source_label.clone(),
+                resource: format!("agent:{id}"),
+                detail: "L4 repo manifest requires an active ${REPO_ROOT} workspace sandbox"
+                    .to_owned(),
+            });
+        }
+        if chunk.layer.is_repo_scoped() && taint == Taint::LocalOnly {
+            let repo_target = self.vars.repo_root.as_deref().map_or_else(
+                || format!(".claude/agents/{id}.md"),
+                |r| format!("{r}/.claude/agents/{id}.md"),
+            );
+            self.enforce_local_only_repo_barrier(
+                chunk,
+                taint,
+                &format!("agent:{id}"),
+                &repo_target,
+            )?;
+        }
+
+        let shadowed = self
+            .agents
+            .get(id)
+            .map_or_default(|prev| append_shadowed(&prev.provenance, prev.summary(), prev));
+
+        self.agents.insert(
+            id.to_owned(),
+            ResolvedAgent {
+                id: id.to_owned(),
+                source: resolved_source,
+                description: spec.description.clone(),
+                instructions: spec.instructions.clone(),
+                read_only: spec.read_only,
+                disallowed_tools: spec.disallowed_tools.clone(),
+                harnesses: spec.harnesses.clone(),
+                models: spec.models.clone(),
+                mode: spec.mode,
+                provenance: LayerProvenance {
+                    winning_layer: chunk.layer,
+                    source_label: chunk.source_label.clone(),
+                    taint,
+                    shadowed,
+                },
+            },
+        );
+        Ok(())
+    }
+
+    fn resolve_skill_target(
+        &self,
+        chunk: &LayerChunk<'_>,
+        spec: &SkillSourceSpec,
+        taint: &mut Taint,
+    ) -> Result<Option<String>, ManifestError> {
+        if let Some(raw_target) = &spec.target {
+            let (expanded, t_local) = self.expand_for_chunk(chunk, raw_target)?;
+            *taint = taint.join(taint_from_bool(t_local));
+            self.enforce_local_only_repo_barrier(chunk, *taint, &spec.id, &expanded)?;
+            self.enforce_repo_sandbox(chunk, &spec.id, &expanded)?;
+            return Ok(Some(expanded));
+        }
+        if chunk.layer.is_repo_scoped() && *taint == Taint::LocalOnly {
+            let repo_default = self.vars.repo_root.as_deref().map_or_else(
+                || format!(".agents/skills/{}", spec.id),
+                |r| format!("{r}/.agents/skills/{}", spec.id),
+            );
+            self.enforce_local_only_repo_barrier(
+                chunk,
+                *taint,
+                &format!("skill:{}", spec.id),
+                &repo_default,
+            )?;
+        }
+        Ok(None)
+    }
+
     fn apply_skill(
         &mut self,
         chunk: &LayerChunk<'_>,
@@ -1759,11 +2250,26 @@ impl ResolverState<'_> {
 
         let mut taint = self.check_rule_taint(chunk, spec.local_only)?;
         let resolved_source = match &spec.source {
-            SkillOrigin::Git { url, git_ref } => {
+            SkillOrigin::Git {
+                url,
+                git_ref,
+                subpath,
+            } => {
                 let (u, u_local) = self.expand_for_chunk(chunk, url)?;
                 let (r, r_local) = self.expand_for_chunk(chunk, git_ref)?;
-                taint = taint.join(taint_from_bool(u_local || r_local));
-                SkillOrigin::Git { url: u, git_ref: r }
+                let (s, s_local) = match subpath {
+                    Some(raw_sub) => {
+                        let (exp, local) = self.expand_for_chunk(chunk, raw_sub)?;
+                        (Some(exp), local)
+                    }
+                    None => (None, false),
+                };
+                taint = taint.join(taint_from_bool(u_local || r_local || s_local));
+                SkillOrigin::Git {
+                    url: u,
+                    git_ref: r,
+                    subpath: s,
+                }
             }
             SkillOrigin::Local { path } => {
                 let (p, p_local) = self.expand_for_chunk(chunk, path)?;
@@ -1772,16 +2278,7 @@ impl ResolverState<'_> {
             }
         };
 
-        let resolved_target = match &spec.target {
-            Some(raw_target) => {
-                let (expanded, t_local) = self.expand_for_chunk(chunk, raw_target)?;
-                taint = taint.join(taint_from_bool(t_local));
-                self.enforce_local_only_repo_barrier(chunk, taint, &spec.id, &expanded)?;
-                self.enforce_repo_sandbox(chunk, &spec.id, &expanded)?;
-                Some(expanded)
-            }
-            None => None,
-        };
+        let resolved_target = self.resolve_skill_target(chunk, spec, &mut taint)?;
         if let SkillOrigin::Local { path } = &resolved_source {
             self.enforce_repo_sandbox(chunk, &spec.id, path)?;
         }
@@ -1812,6 +2309,7 @@ impl ResolverState<'_> {
                 id: spec.id.clone(),
                 source: resolved_source,
                 include: spec.include.clone(),
+                exclude: spec.exclude.clone(),
                 rename: spec.rename.clone(),
                 harnesses: spec.harnesses.clone(),
                 target: resolved_target,
@@ -2255,9 +2753,22 @@ fn path_reaches_root(candidate: &str, repo_root: &str, anchor_relative_to_root: 
             .is_some_and(|prefix| prefix == root_segs.as_slice())
 }
 
+fn is_valid_agent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn parse_resource_query(query: &str) -> (Option<ResourceKind>, &str) {
     if let Some(rest) = query.strip_prefix("instruction:") {
         (Some(ResourceKind::Instruction), rest)
+    } else if let Some(rest) = query.strip_prefix("file:") {
+        (Some(ResourceKind::File), rest)
+    } else if let Some(rest) = query.strip_prefix("agent:") {
+        (Some(ResourceKind::Agent), rest)
     } else if let Some(rest) = query.strip_prefix("skill:") {
         (Some(ResourceKind::Skill), rest)
     } else if let Some(rest) = query.strip_prefix("mcp:") {
@@ -2334,6 +2845,36 @@ pub fn explain_layered_resource(profile: &ResolvedProfile, resource: &str) -> La
             resolved_value: to_json_value(inst),
             summary: inst.summary(),
             shadowed: inst.provenance.shadowed.clone(),
+        });
+    }
+
+    if kind_filter.is_none_or(|k| k == ResourceKind::File)
+        && let Some(file) = profile.files.get(needle)
+    {
+        matches.push(ExplainedResource {
+            kind: ResourceKind::File,
+            id: file.id.clone(),
+            winning_layer: file.provenance.winning_layer,
+            source_label: file.provenance.source_label.clone(),
+            taint: file.provenance.taint,
+            resolved_value: to_json_value(file),
+            summary: file.summary(),
+            shadowed: file.provenance.shadowed.clone(),
+        });
+    }
+
+    if kind_filter.is_none_or(|k| k == ResourceKind::Agent)
+        && let Some(agent) = profile.agents.get(needle)
+    {
+        matches.push(ExplainedResource {
+            kind: ResourceKind::Agent,
+            id: agent.id.clone(),
+            winning_layer: agent.provenance.winning_layer,
+            source_label: agent.provenance.source_label.clone(),
+            taint: agent.provenance.taint,
+            resolved_value: to_json_value(agent),
+            summary: agent.summary(),
+            shadowed: agent.provenance.shadowed.clone(),
         });
     }
 
