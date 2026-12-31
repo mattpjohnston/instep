@@ -1,6 +1,6 @@
 # Product
 
-You use three coding agents on a laptop and a Linux workstation. You add a skill to your shared folder, disable a rule in one client, and wire an MCP server on the desktop. A week later, one client silently lacks nine of your skills, another loads a third client's rule file behind your back, six manual-only skills lack Codex's separate opt-out sidecar, and both machines have quietly drifted apart.
+You bounce between CLI coding agents, Amp, and Grok Build across a laptop and a Linux workstation. You add a skill to your shared folder, disable a rule in one client, and wire a terminal-only MCP server on the desktop. A week later, one client silently lacks nine of your skills, another inherits a third client's rules, hooks, or terminal-only MCPs behind your back, six manual-only skills lack Codex's separate opt-out sidecar, and both machines have quietly drifted apart.
 
 Instep answers one question before you spend a single prompt:
 
