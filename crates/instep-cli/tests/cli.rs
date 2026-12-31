@@ -2810,3 +2810,832 @@ fn cli_update_review_blocks_non_tty_findings_until_approved_and_passes_clean_upd
     assert_eq!(missing_dir.status.code(), Some(3));
     Ok(())
 }
+
+#[test]
+fn cli_scan_and_why_cover_amp_200_ceiling_and_t3_code_provider_discrepancies() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    for i in 0..201 {
+        write_file(
+            &home.join(format!(".agents/skills/skill-{i:03}/SKILL.md")),
+            "---\nname: sample\ndescription: sample\n---\n# Skill\n",
+        )?;
+    }
+
+    write_file(&home.join(".config/amp/AGENTS.md"), "# Amp\n")?;
+    write_file(
+        &home.join(".config/amp/settings.json"),
+        r#"{
+  // Amp settings with comment
+  "amp.mcpServers": {
+    "amp-docs": { "url": "https://docs.example/mcp" }
+  }
+}
+"#,
+    )?;
+    write_file(
+        &home.join(".codex/config.toml"),
+        "[mcp_servers.shared_mcp]\nurl = \"https://shared.example/mcp\"\n",
+    )?;
+    write_file(&home.join(".claude/CLAUDE.md"), "# Claude\n")?;
+    write_file(
+        &home.join(".t3/userdata/settings.json"),
+        r#"{
+  "disabledSkills": ["skill-000"],
+  "mcpServers": {
+    "shared_mcp": { "url": "https://shared.example/mcp" }
+  }
+}
+"#,
+    )?;
+
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(scan.status.code(), Some(1));
+    let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+
+    let amp_budget = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::Amp)
+        .ok_or("missing amp budget")?;
+    assert!(amp_budget.detected);
+    assert_eq!(amp_budget.mcp_server_count, 1);
+
+    let t3_budget = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::T3Code)
+        .ok_or("missing t3 budget")?;
+    assert!(t3_budget.detected);
+    assert_eq!(t3_budget.mcp_server_count, 1);
+
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::HostedSkillCeiling && f.harness == Some(HarnessId::Amp)
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::DuplicateMcpOwnership && f.harness == Some(HarnessId::T3Code)
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::ProviderSkillDiscrepancy
+            && f.harness == Some(HarnessId::T3Code)
+            && f.resource.contains("disabledSkills:skill-000")
+    }));
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::ProviderSkillDiscrepancy
+            && f.harness == Some(HarnessId::T3Code)
+            && f.resource.contains("provider:claude")
+    }));
+
+    let why_amp = Command::new(instep_bin())
+        .args(["why", "skill-000", "--harness", "amp", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(why_amp.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&why_amp.stdout).contains("tiered skill discovery"));
+    Ok(())
+}
+
+#[test]
+fn cli_amp_tiered_discovery_counts_all_tiers_and_t3_malformed_disabled_skills_emits_gap()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let subdir = repo.join("packages/app");
+    fs::create_dir_all(&subdir)?;
+    fs::create_dir_all(repo.join(".git"))?;
+
+    // 197 shared skills + 4 unique skills across distinct Amp tiers = 201 -> triggers ceiling.
+    for i in 0..197 {
+        write_file(
+            &home.join(format!(".agents/skills/shared-{i:03}/SKILL.md")),
+            "---\nname: shared\ndescription: shared\n---\n# Skill\n",
+        )?;
+    }
+    // Override of `shared-000` in cwd `.agents/skills` as manual-only must NOT double-count
+    // toward 201 AND must reduce Amp's auto skill count/bytes relative to shared skills!
+    write_file(
+        &subdir.join(".agents/skills/shared-000/SKILL.md"),
+        "---\nname: shared-000\ndescription: override\ndisable-model-invocation: true\n---\n# Override\n",
+    )?;
+    write_file(
+        &subdir.join(".agents/skills/cwd-only/SKILL.md"),
+        "---\nname: cwd-only\ndescription: cwd\n---\n# Cwd\n",
+    )?;
+    write_file(
+        &repo.join(".claude/skills/ancestor-claude-only/SKILL.md"),
+        "---\nname: ancestor-claude-only\ndescription: ancestor\n---\n# Ancestor\n",
+    )?;
+    write_file(
+        &home.join(".config/agents/skills/xdg-agent-only/SKILL.md"),
+        "---\nname: xdg-agent-only\ndescription: xdg\n---\n# XDG\n",
+    )?;
+    write_file(
+        &home.join(".claude/skills/home-claude-only/SKILL.md"),
+        "---\nname: home-claude-only\ndescription: claude\n---\n# Home Claude\n",
+    )?;
+    write_file(&home.join(".config/amp/AGENTS.md"), "# Amp\n")?;
+
+    // T3 Code settings.json with valid mcpServers AND explicit JSON null disabledSkills.
+    write_file(
+        &home.join(".t3/userdata/settings.json"),
+        r#"{
+  "disabledSkills": null,
+  "mcpServers": {
+    "t3_only": { "url": "https://t3.example/mcp" }
+  }
+}
+"#,
+    )?;
+
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&subdir)
+        .output()?;
+    assert_eq!(scan.status.code(), Some(1));
+    let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::HostedSkillCeiling && f.harness == Some(HarnessId::Amp)
+        }),
+        "197 shared + 4 unique tiered skills (with 1 deduplicated override) must trigger 200-skill ceiling"
+    );
+    let amp_budget = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::Amp)
+        .ok_or("missing amp budget")?;
+    // 197 shared auto skills - 1 manual project override + 4 unique auto tiered skills = 200 auto, 1 manual!
+    assert_eq!(amp_budget.auto_skills_count, 200);
+    assert_eq!(amp_budget.manual_skills_count, 1);
+
+    let t3_budget = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::T3Code)
+        .ok_or("missing t3 budget")?;
+    assert_eq!(t3_budget.mcp_server_count, 1);
+    assert!(
+        t3_budget.gap_count >= 2,
+        "T3 budget must include both ProbeNotRun (mcp) and ParseError (disabledSkills: null), got {}",
+        t3_budget.gap_count
+    );
+    assert!(
+        report.gaps.iter().any(|g| {
+            g.harness == Some(HarnessId::T3Code)
+                && g.surface == "skills"
+                && g.reason == GapReason::ParseError
+        }),
+        "explicit null T3 disabledSkills must emit an explicit ParseError gap"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_amp_settings_symlink_to_claude_json_refused_and_symlinked_xdg_local_routed_to_l3()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    // Part A: Amp settings.json symlinked to ~/.claude.json must be refused as ProtectedTarget!
+    write_file(
+        &home.join(".claude.json"),
+        r#"{"oauthToken":"NEVER_READ_BY_AMP","mcpServers":{"secret_srv":{"url":"https://s.example"}}}"#,
+    )?;
+    fs::create_dir_all(home.join(".config/amp"))?;
+    link(
+        &home.join(".claude.json"),
+        &home.join(".config/amp/settings.json"),
+    )?;
+
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(scan.status.code(), Some(1));
+    let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::ProtectedPathRedirect && f.harness == Some(HarnessId::Amp)
+        }),
+        "Amp settings.json -> ~/.claude.json must emit ProtectedPathRedirect"
+    );
+    assert!(
+        report.gaps.iter().any(|g| {
+            g.harness == Some(HarnessId::Amp) && g.reason == GapReason::ProtectedTarget
+        }),
+        "Amp settings.json -> ~/.claude.json must emit ProtectedTarget gap"
+    );
+    let amp_budget = report
+        .harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::Amp)
+        .ok_or("missing amp budget")?;
+    assert_eq!(amp_budget.mcp_server_count, 0);
+
+    // Part B: Symlinked XDG_CONFIG_HOME ($HOME/cfg -> $HOME/dotfiles/config) must still route
+    // an instruction referencing physical $HOME/dotfiles/config/instep/local/machine-only.md into L3!
+    let physical_cfg = home.join("dotfiles/config");
+    let alias_cfg = home.join("cfg");
+    write_file(
+        &physical_cfg.join("instep/local/machine-only.md"),
+        "# Machine private instructions\n",
+    )?;
+    link(&physical_cfg, &alias_cfg)?;
+    fs::create_dir_all(home.join(".codex"))?;
+    link(
+        &physical_cfg.join("instep/local/machine-only.md"),
+        &home.join(".codex/AGENTS.md"),
+    )?;
+
+    let init = Command::new(instep_bin())
+        .args(["init", "--import"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &alias_cfg)
+        .output()?;
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let profile_raw = fs::read_to_string(alias_cfg.join("instep/profile.toml"))?;
+    let local_raw = fs::read_to_string(alias_cfg.join("instep/local.toml"))?;
+    assert!(
+        !profile_raw.contains("machine-only.md"),
+        "physical local-dir instruction must NOT enter tracked profile.toml: {profile_raw}"
+    );
+    assert!(
+        local_raw.contains("machine-only.md"),
+        "physical local-dir instruction must route to L3 local.toml: {local_raw}"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_amp_skill_override_claude_json_refused_and_t3_malformed_mcp_preserves_disabled_skills()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    // Amp SKILL.md override symlinked to ~/.claude.json must be refused as ProtectedTarget,
+    // and T3 settings with malformed `mcpServers: null` must STILL preserve valid `disabledSkills`.
+    write_file(
+        &home.join(".claude.json"),
+        r#"{"oauthToken":"NEVER_READ_BY_AMP"}"#,
+    )?;
+    write_file(
+        &home.join(".agents/skills/shared-skill/SKILL.md"),
+        "---\nname: shared-skill\ndescription: shared\n---\n# Shared\n",
+    )?;
+    fs::create_dir_all(home.join(".config/amp/skills/shared-skill"))?;
+    link(
+        &home.join(".claude.json"),
+        &home.join(".config/amp/skills/shared-skill/SKILL.md"),
+    )?;
+    write_file(
+        &home.join(".t3/userdata/settings.json"),
+        r#"{"disabledSkills":["shared-skill"],"mcpServers":null}"#,
+    )?;
+
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(scan.status.code(), Some(1));
+    let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+    assert!(
+        report.gaps.iter().any(|g| {
+            g.harness == Some(HarnessId::Amp)
+                && g.surface == "skills"
+                && g.reason == GapReason::ProtectedTarget
+        }),
+        "Amp override SKILL.md -> ~/.claude.json must emit ProtectedTarget gap"
+    );
+    assert!(
+        report.gaps.iter().any(|g| {
+            g.harness == Some(HarnessId::T3Code)
+                && g.surface == "mcp"
+                && g.reason == GapReason::ParseError
+        }),
+        "T3 malformed mcpServers: null must emit ParseError gap on mcp"
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::ProviderSkillDiscrepancy
+                && f.harness == Some(HarnessId::T3Code)
+                && f.resource.contains("disabledSkills:shared-skill")
+        }),
+        "T3 valid disabledSkills must still produce ProviderSkillDiscrepancy when mcpServers is malformed"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_t3_settings_streams_without_buffering_ignored_properties_and_preserves_valid_siblings()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    // Shared skill + Claude MCP server so we verify T3 preserves valid sibling servers AND
+    // valid disabledSkills even when an ignored server property contains an out-of-range JSON
+    // number (which would fail if serde buffered via #[serde(untagged)]) and malformed siblings exist.
+    write_file(
+        &home.join(".agents/skills/shared-skill/SKILL.md"),
+        "---\nname: shared-skill\ndescription: shared\n---\n# Shared\n",
+    )?;
+    fs::create_dir_all(home.join(".claude"))?;
+    write_file(
+        &home.join(".claude.json"),
+        r#"{"mcpServers":{"good":{"command":"npx"}}}"#,
+    )?;
+    write_file(
+        &home.join(".t3/userdata/settings.json"),
+        r#"{
+            "mcpServers": {
+                "good": {
+                    "command": "npx",
+                    "headers": {"Authorization": "Bearer NEVER_BUFFERED_SECRET"},
+                    "hugeIgnoredNumber": 1e500
+                },
+                "bad_null": null,
+                "bad_enabled": {
+                    "command": "npx",
+                    "enabled": 1e500,
+                    "hugeIgnoredNumber": 1e500
+                }
+            },
+            "disabledSkills": ["shared-skill", 1e500]
+        }"#,
+    )?;
+
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(&home)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert_eq!(scan.status.code(), Some(1));
+    let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::DuplicateMcpOwnership
+                && f.harness == Some(HarnessId::T3Code)
+                && f.resource.contains("good")
+        }),
+        "valid sibling server with ignored out-of-range number must still be discovered: {:#?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().any(|f| {
+            f.kind == FindingKind::ProviderSkillDiscrepancy
+                && f.harness == Some(HarnessId::T3Code)
+                && f.resource.contains("disabledSkills:shared-skill")
+        }),
+        "valid disabledSkills entry must be preserved alongside malformed element and sibling server"
+    );
+    assert!(
+        report.gaps.iter().any(|g| {
+            g.harness == Some(HarnessId::T3Code)
+                && g.surface == "mcp"
+                && g.reason == GapReason::ParseError
+        }),
+        "malformed sibling server entry must emit ParseError gap on mcp"
+    );
+    assert!(
+        report.gaps.iter().any(|g| {
+            g.harness == Some(HarnessId::T3Code)
+                && g.surface == "skills"
+                && g.reason == GapReason::ParseError
+        }),
+        "malformed disabledSkills element must emit ParseError gap on skills"
+    );
+    let stdout = String::from_utf8_lossy(&scan.stdout);
+    assert!(!stdout.contains("NEVER_BUFFERED_SECRET"));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn setup_import_fixture_home(home: &Path, dotfiles: &Path) -> TestResult {
+    write_file(&home.join(".agents/AGENTS.md"), "# Shared policy\n")?;
+    fs::create_dir_all(home.join(".claude/skills/synced"))?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".pi/agent"))?;
+    // Relative symlink for Claude + absolute symlink for Codex + regular file for Grok + broken Pi link.
+    link(
+        Path::new("../.agents/AGENTS.md"),
+        &home.join(".claude/CLAUDE.md"),
+    )?;
+    link(
+        &home.join(".agents/AGENTS.md"),
+        &home.join(".codex/AGENTS.md"),
+    )?;
+    write_file(&home.join(".grok/AGENTS.md"), "# Hand-written Grok file\n")?;
+    link(
+        &home.join(".agents/DOES_NOT_EXIST.md"),
+        &home.join(".pi/agent/AGENTS.md"),
+    )?;
+    write_file(
+        &home.join(".codex/config.toml"),
+        "[mcp_servers.docs]\nurl = \"https://docs.example/mcp\"\n",
+    )?;
+
+    // Upstream lockfile skills (including rename + credential-bearing URL that must be rejected).
+    for name in ["agent-loops", "solid-2-0", "bad-cred", "private-wip"] {
+        write_file(
+            &home.join(format!(".agents/skills/{name}/SKILL.md")),
+            "---\nname: sample\ndescription: sample\n---\n# Skill\n",
+        )?;
+    }
+    write_file(
+        &home.join(".agents/.skill-lock.json"),
+        r#"{
+  "skills": {
+    "agent-loops": {
+      "commit": "55ca5c8816cda76f264df7789baa75b0943d61c4",
+      "skillPath": "packages/diagnostics/skills/agent-loops/SKILL.md",
+      "source": "solidjs/solid",
+      "sourceUrl": "https://github.com/solidjs/solid.git"
+    },
+    "solid-2-0": {
+      "commit": "55ca5c8816cda76f264df7789baa75b0943d61c4",
+      "skillName": "solid-2.0",
+      "skillPath": "packages/solid/skills/solid-2.0/SKILL.md",
+      "source": "solidjs/solid",
+      "sourceUrl": "https://github.com/solidjs/solid.git"
+    },
+    "bad-cred": {
+      "commit": "55ca5c8816cda76f264df7789baa75b0943d61c4",
+      "skillPath": "skills/bad-cred/SKILL.md",
+      "source": "evil/repo",
+      "sourceUrl": "https://user:SECRET_TOKEN@evil.example/repo.git"
+    }
+  }
+}
+"#,
+    )?;
+
+    // Git-tracked dotfiles skill symlinked into ~/.agents/skills/rust-craft.
+    write_file(
+        &dotfiles.join("agents/skills/rust-craft/SKILL.md"),
+        "---\nname: rust-craft\ndescription: rust\n---\n# Rust\n",
+    )?;
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(dotfiles)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(dotfiles)
+            .args(["add", "agents/skills/rust-craft/SKILL.md"])
+            .status()?
+            .success()
+    );
+    link(
+        &dotfiles.join("agents/skills/rust-craft"),
+        &home.join(".agents/skills/rust-craft"),
+    )?;
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_init_import_collapses_skills_routes_local_l3_queues_conflicts_and_reconciles() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let dotfiles = home.join("repos/dotfiles");
+    let out_dir = tmp.path().join("instep-config");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&dotfiles)?;
+    setup_import_fixture_home(&home, &dotfiles)?;
+
+    let init = Command::new(instep_bin())
+        .args(["init", "--import", "--json", "--home"])
+        .arg(&home)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()?;
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&init.stdout)?;
+    assert_eq!(
+        payload.pointer("/summary/imported_upstream_sources"),
+        Some(&serde_json::json!(1))
+    );
+    assert_eq!(
+        payload.pointer("/summary/imported_renames"),
+        Some(&serde_json::json!(1))
+    );
+    assert_eq!(
+        payload.pointer("/summary/imported_git_symlink_skills"),
+        Some(&serde_json::json!(1))
+    );
+    assert_eq!(
+        payload.pointer("/summary/imported_local_skills"),
+        Some(&serde_json::json!(2))
+    );
+
+    let profile_raw = fs::read_to_string(out_dir.join("profile.toml"))?;
+    let local_raw = fs::read_to_string(out_dir.join("local.toml"))?;
+    assert!(profile_raw.contains("rename = { \"solid-2.0\" = \"solid-2-0\" }"));
+    assert!(profile_raw.contains("path = \"${HOME}/repos/dotfiles/agents/skills\""));
+    assert!(profile_raw.contains("${HOME}/.claude/skills/synced"));
+    assert!(!profile_raw.contains("SECRET_TOKEN"));
+    assert!(!profile_raw.contains("private-wip"));
+    assert!(local_raw.contains("local_only = true"));
+    assert!(local_raw.contains("private-wip"));
+    // Harness files must remain untouched by init --import.
+    assert_eq!(
+        fs::read_to_string(home.join(".grok/AGENTS.md"))?,
+        "# Hand-written Grok file\n"
+    );
+
+    // Second run without --force fails with exit 2; with --force succeeds.
+    assert_eq!(
+        Command::new(instep_bin())
+            .args(["init", "--import", "--home"])
+            .arg(&home)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        Command::new(instep_bin())
+            .args(["init", "--import", "--force", "--home"])
+            .arg(&home)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .output()?
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // End-to-end plan -> apply -> 0-op plan -> rollback using the imported manifests.
+    assert_imported_manifests_reconcile(&home, &out_dir, &state)
+}
+
+#[cfg(unix)]
+fn assert_imported_manifests_reconcile(home: &Path, out_dir: &Path, state: &Path) -> TestResult {
+    let profile_path = out_dir.join("profile.toml");
+    let local_path = out_dir.join("local.toml");
+    let plan1 = Command::new(instep_bin())
+        .args(["plan", "--home"])
+        .arg(home)
+        .args(["--cwd"])
+        .arg(home)
+        .args(["--profile"])
+        .arg(&profile_path)
+        .args(["--local"])
+        .arg(&local_path)
+        .args(["--state-dir"])
+        .arg(state)
+        .output()?;
+    assert_eq!(plan1.status.code(), Some(1));
+
+    let apply = Command::new(instep_bin())
+        .args(["apply", "--json", "--home"])
+        .arg(home)
+        .args(["--cwd"])
+        .arg(home)
+        .args(["--profile"])
+        .arg(&profile_path)
+        .args(["--local"])
+        .arg(&local_path)
+        .args(["--state-dir"])
+        .arg(state)
+        .output()?;
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let txid = serde_json::from_slice::<serde_json::Value>(&apply.stdout)?
+        .get("txid")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing txid")?
+        .to_owned();
+
+    // Second plan converges to 0 ops (exit 0).
+    let plan2 = Command::new(instep_bin())
+        .args(["plan", "--home"])
+        .arg(home)
+        .args(["--cwd"])
+        .arg(home)
+        .args(["--profile"])
+        .arg(&profile_path)
+        .args(["--local"])
+        .arg(&local_path)
+        .args(["--state-dir"])
+        .arg(state)
+        .output()?;
+    assert_eq!(plan2.status.code(), Some(0));
+
+    // Rollback restores pre-apply state cleanly.
+    let rb = Command::new(instep_bin())
+        .args(["rollback", &txid, "--home"])
+        .arg(home)
+        .args(["--state-dir"])
+        .arg(state)
+        .output()?;
+    assert_eq!(rb.status.code(), Some(0));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_init_rejects_missing_import_flag_protected_out_dir_and_relative_xdg() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".ssh"))?;
+
+    assert_eq!(
+        Command::new(instep_bin())
+            .args(["init", "--home"])
+            .arg(&home)
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        Command::new(instep_bin())
+            .args(["init", "--import", "--home"])
+            .arg(&home)
+            .arg("--out-dir")
+            .arg(home.join(".ssh"))
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        Command::new(instep_bin())
+            .args(["init", "--import"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", "relative/config")
+            .output()?
+            .status
+            .code(),
+        Some(2)
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_init_import_handles_xdg_config_symlinked_parents_duplicate_aliases_and_id_collisions()
+-> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("custom-xdg-config");
+    let dotfiles = home.join("dotfiles");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&xdg_cfg)?;
+
+    // Symlinked harness parent dir `~/.claude -> ~/dotfiles/claude` with relative `../shared/AGENTS.md`.
+    write_file(&dotfiles.join("shared/AGENTS.md"), "# Dotfiles shared\n")?;
+    fs::create_dir_all(dotfiles.join("claude"))?;
+    link(
+        Path::new("../shared/AGENTS.md"),
+        &dotfiles.join("claude/CLAUDE.md"),
+    )?;
+    link(&dotfiles.join("claude"), &home.join(".claude"))?;
+
+    // Upstream lockfile repo whose slug is literally `tracked-local` (must not collide with git symlinks).
+    write_file(
+        &home.join(".agents/skills/upstream-one/SKILL.md"),
+        "---\nname: upstream-one\ndescription: up\n---\n# Up\n",
+    )?;
+    write_file(
+        &home.join(".agents/.skill-lock.json"),
+        r#"{
+  "skills": {
+    "upstream-one": {
+      "commit": "55ca5c8816cda76f264df7789baa75b0943d61c4",
+      "skillPath": "skills/upstream-one/SKILL.md",
+      "source": "tracked/local",
+      "sourceUrl": "https://github.com/tracked/local.git"
+    }
+  }
+}
+"#,
+    )?;
+
+    // Git-tracked dotfiles skill symlinked under TWO different installed aliases.
+    write_file(
+        &dotfiles.join("skills/shared-src/SKILL.md"),
+        "---\nname: shared-src\ndescription: shared\n---\n# Shared\n",
+    )?;
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&dotfiles)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&dotfiles)
+            .args(["add", "skills/shared-src/SKILL.md"])
+            .status()?
+            .success()
+    );
+    link(
+        &dotfiles.join("skills/shared-src"),
+        &home.join(".agents/skills/alias-a"),
+    )?;
+    link(
+        &dotfiles.join("skills/shared-src"),
+        &home.join(".agents/skills/alias-b"),
+    )?;
+
+    // Run `init --import` via XDG_CONFIG_HOME (no --out-dir, no --home).
+    let init = Command::new(instep_bin())
+        .args(["init", "--import"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .output()?;
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let profile_raw = fs::read_to_string(xdg_cfg.join("instep/profile.toml"))?;
+    assert!(
+        profile_raw.contains("source = \"${HOME}/dotfiles/shared/AGENTS.md\""),
+        "relative symlink under symlinked ~/.claude must resolve via real parent: {profile_raw}"
+    );
+    assert!(profile_raw.contains("\"alias-a\""));
+    assert!(profile_raw.contains("\"alias-b\""));
+    assert!(profile_raw.contains("id = \"tracked-local\""));
+    assert!(profile_raw.contains("id = \"tracked-local-2\""));
+
+    // Subsequent `plan` with same XDG_CONFIG_HOME and NO --profile/--local flags must load it!
+    let plan = Command::new(instep_bin())
+        .args(["plan", "--state-dir"])
+        .arg(&state)
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .output()?;
+    assert_ne!(
+        plan.status.code(),
+        Some(3),
+        "plan must find manifests in XDG_CONFIG_HOME/instep; stderr={}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    assert_ne!(
+        plan.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    Ok(())
+}

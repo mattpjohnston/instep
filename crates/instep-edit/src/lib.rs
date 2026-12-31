@@ -173,6 +173,23 @@ pub fn plan_paths_from_discover_options(options: &DiscoverOptions) -> PlanPaths 
     } else {
         None
     };
+    let amp_json = options
+        .home_dir
+        .join(".config")
+        .join("amp")
+        .join("settings.json");
+    let amp_jsonc = options
+        .home_dir
+        .join(".config")
+        .join("amp")
+        .join("settings.jsonc");
+    let amp_config = if fs::symlink_metadata(&amp_json).is_ok() {
+        None
+    } else if fs::symlink_metadata(&amp_jsonc).is_ok() {
+        Some(path_to_posix(&amp_jsonc))
+    } else {
+        None
+    };
     let repo_root = fs::canonicalize(&options.cwd)
         .ok()
         .or_else(|| options.cwd.is_absolute().then(|| options.cwd.clone()))
@@ -184,6 +201,7 @@ pub fn plan_paths_from_discover_options(options: &DiscoverOptions) -> PlanPaths 
         pi_agent_dir: options.pi_agent_dir.as_deref().map(path_to_posix),
         copilot_home: options.copilot_home.as_deref().map(path_to_posix),
         opencode_config,
+        amp_config,
     }
 }
 
@@ -271,6 +289,19 @@ fn path_op_needs_execution(op: &PlanOp, home: &Path) -> Result<bool, EditError> 
     }
 }
 
+fn decode_jsonc_layout(
+    v2_servers_wrapper: bool,
+    amp_mcp_key: bool,
+) -> Result<instep_core::JsoncMcpLayout, EditError> {
+    instep_core::JsoncMcpLayout::from_flags(v2_servers_wrapper, amp_mcp_key).ok_or_else(|| {
+        EditError::InvalidOperation {
+            detail:
+                "invalid JSONC MCP layout flags: both v2_servers_wrapper and amp_mcp_key are set"
+                    .to_owned(),
+        }
+    })
+}
+
 fn config_op_needs_execution(op: &PlanOp, home: &Path) -> Result<bool, EditError> {
     match op {
         PlanOp::TomlSetMcp {
@@ -304,21 +335,27 @@ fn config_op_needs_execution(op: &PlanOp, home: &Path) -> Result<bool, EditError
             spec,
             enabled,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
         } => {
             validate_mcp_transport_env_refs(spec)?;
+            let layout = decode_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?;
             check_config_transform(file, home, false, |raw| {
-                jsonc_set_mcp(raw, server_name, spec, *enabled, *v2_servers_wrapper)
+                jsonc_set_mcp(raw, server_name, spec, *enabled, layout)
             })
         }
         PlanOp::JsoncRemoveMcp {
             file,
             server_name,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
-        } => check_config_prune_transform(file, home, false, |raw| {
-            jsonc_remove_mcp(raw, server_name, *v2_servers_wrapper)
-        }),
+        } => {
+            let layout = decode_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?;
+            check_config_prune_transform(file, home, false, |raw| {
+                jsonc_remove_mcp(raw, server_name, layout)
+            })
+        }
         PlanOp::JsonKeySliceSetMcp {
             file,
             server_name,

@@ -26,6 +26,7 @@ fn make_harness(
         }],
         dedicated_skills: dedicated,
         dedicated_only_skills: dedicated_only,
+        skill_overrides: Vec::new(),
         reserved_dirs: reserved,
         broken_skill_links: Vec::new(),
         mcp_servers: mcp,
@@ -408,4 +409,101 @@ fn unreadable_skills_gap_suppresses_false_missing_and_false_diff_drift() {
             .iter()
             .any(|d| d.harness.as_deref() == Some("claude") && d.field == "dedicated_skills")
     );
+}
+
+#[test]
+fn amp_hosted_skill_ceiling_flags_above_200_and_t3_aliases_parse()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!("amp".parse::<HarnessId>()?, HarnessId::Amp);
+    assert_eq!("t3".parse::<HarnessId>()?, HarnessId::T3Code);
+    assert_eq!("t3-code".parse::<HarnessId>()?, HarnessId::T3Code);
+    assert_eq!("t3code".parse::<HarnessId>()?, HarnessId::T3Code);
+
+    let shared_200: Vec<SkillEntry> = (0..200)
+        .map(|i| SkillEntry {
+            name: format!("skill-{i:03}"),
+            canonical_path: format!("${{HOME}}/.agents/skills/skill-{i:03}"),
+            manual_only: false,
+            has_codex_manual_policy: false,
+            frontmatter_bytes: 32,
+            body_lines: 10,
+            script_count: 0,
+            has_unpinned_runner: false,
+        })
+        .collect();
+
+    let mut snap = HostSnapshot {
+        host_id: "amp-host".to_owned(),
+        os: "macos".to_owned(),
+        arch: "aarch64".to_owned(),
+        captured_at: "2026-12-30T21:00:00Z".to_owned(),
+        shared_skills: shared_200,
+        harnesses: vec![
+            make_harness(
+                HarnessId::Amp,
+                "${HOME}/.config/amp/AGENTS.md",
+                BTreeSet::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                Vec::new(),
+            ),
+            make_harness(
+                HarnessId::T3Code,
+                "${HOME}/.t3/AGENTS.md",
+                BTreeSet::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                Vec::new(),
+            ),
+        ],
+        leaks: Vec::new(),
+        host_gaps: Vec::new(),
+    };
+
+    // At exactly 200 skills, no HostedSkillCeiling finding should fire.
+    let at_limit = diagnose(&snap);
+    assert!(
+        !at_limit
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::HostedSkillCeiling)
+    );
+
+    // Adding 1 Amp dedicated-only skill pushes discovered total to 201 -> fires HostedSkillCeiling.
+    if let Some(amp) = snap
+        .harnesses
+        .iter_mut()
+        .find(|h| h.harness == HarnessId::Amp)
+    {
+        amp.dedicated_only_skills.push(SkillEntry {
+            name: "amp-extra".to_owned(),
+            canonical_path: "${HOME}/.config/amp/skills/amp-extra".to_owned(),
+            manual_only: false,
+            has_codex_manual_policy: false,
+            frontmatter_bytes: 32,
+            body_lines: 10,
+            script_count: 0,
+            has_unpinned_runner: false,
+        });
+    }
+    let over_limit = diagnose(&snap);
+    assert!(over_limit.findings.iter().any(|f| {
+        f.kind == FindingKind::HostedSkillCeiling && f.harness == Some(HarnessId::Amp)
+    }));
+
+    let why_amp = explain(&snap, "skill-000", Some(HarnessId::Amp));
+    assert!(
+        why_amp
+            .harnesses
+            .first()
+            .is_some_and(|r| r.detail.contains("tiered skill discovery"))
+    );
+    let why_t3 = explain(&snap, "skill-000", Some(HarnessId::T3Code));
+    assert!(
+        why_t3
+            .harnesses
+            .first()
+            .is_some_and(|r| r.detail.contains("T3 Code providers"))
+    );
+    Ok(())
 }

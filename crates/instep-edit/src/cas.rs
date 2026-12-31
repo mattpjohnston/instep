@@ -23,6 +23,7 @@ const PROTECTED_FILENAMES: &[&str] = &[
     ".credentials.json",
     "antigravity-oauth-token",
     "mcp-auth.json",
+    "secrets.json",
     ".env",
     "id_rsa",
     "id_ed25519",

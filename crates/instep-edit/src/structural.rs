@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
 
-use instep_core::{McpExposure, McpSpecTransport};
+use instep_core::{JsoncMcpLayout, McpExposure, McpSpecTransport};
 use instep_discover::normalize_home_path;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
@@ -44,6 +44,30 @@ pub struct ManagedMcpState {
     pub use_server_url: bool,
     #[serde(default)]
     pub v2_servers_wrapper: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jsonc_container: Option<JsoncMcpLayout>,
+}
+
+impl ManagedMcpState {
+    /// Resolve the typed JSONC container layout while preserving Unit 2 wire compatibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EditError::InvalidDocument`] if `v2_servers_wrapper` conflicts with `jsonc_container`.
+    pub fn jsonc_layout(&self) -> Result<JsoncMcpLayout, EditError> {
+        match (self.v2_servers_wrapper, self.jsonc_container) {
+            (false, None | Some(JsoncMcpLayout::McpServers)) => Ok(JsoncMcpLayout::McpServers),
+            (true, None | Some(JsoncMcpLayout::OpenCodeV2)) => Ok(JsoncMcpLayout::OpenCodeV2),
+            (false, Some(JsoncMcpLayout::AmpMcpServers)) => Ok(JsoncMcpLayout::AmpMcpServers),
+            (true, Some(JsoncMcpLayout::McpServers | JsoncMcpLayout::AmpMcpServers))
+            | (false, Some(JsoncMcpLayout::OpenCodeV2)) => Err(EditError::InvalidDocument {
+                format: "WAL",
+                path: "<managed-mcp-state>".to_owned(),
+                detail: "managed MCP state has conflicting v2_servers_wrapper and jsonc_container"
+                    .to_owned(),
+            }),
+        }
+    }
 }
 
 /// Result of inspecting an existing MCP entry in a configuration file without copying secrets.
@@ -549,6 +573,7 @@ fn parse_toml_managed_stdio(sub: &Table, explicit_enabled: Option<bool>) -> Exis
         explicit_enabled,
         use_server_url: false,
         v2_servers_wrapper: false,
+        jsonc_container: None,
     })
 }
 
@@ -592,6 +617,7 @@ fn parse_toml_managed_http(sub: &Table, explicit_enabled: Option<bool>) -> Exist
         explicit_enabled,
         use_server_url: false,
         v2_servers_wrapper: false,
+        jsonc_container: None,
     })
 }
 
@@ -1223,6 +1249,7 @@ fn parse_opencode_managed_local(
         explicit_enabled,
         use_server_url: false,
         v2_servers_wrapper: true,
+        jsonc_container: None,
     })
 }
 
@@ -1275,6 +1302,7 @@ fn parse_opencode_managed_remote(
         explicit_enabled,
         use_server_url: false,
         v2_servers_wrapper: true,
+        jsonc_container: None,
     })
 }
 
@@ -1379,6 +1407,7 @@ fn parse_standard_managed_stdio(
         explicit_enabled,
         use_server_url: false,
         v2_servers_wrapper: false,
+        jsonc_container: None,
     })
 }
 
@@ -1433,6 +1462,7 @@ fn parse_standard_managed_http(
         explicit_enabled,
         use_server_url,
         v2_servers_wrapper: false,
+        jsonc_container: None,
     })
 }
 
@@ -1493,82 +1523,72 @@ fn serde_value_to_cst(val: &Value) -> CstInputValue {
     }
 }
 
+fn lookup_jsonc_top_key_readonly(
+    root_obj: &CstObject,
+    key: &str,
+) -> Result<Option<CstObject>, EditError> {
+    let server_props: Vec<_> = root_obj
+        .properties()
+        .into_iter()
+        .filter(|p| p.name().and_then(|n| n.decoded_value().ok()).as_deref() == Some(key))
+        .collect();
+    if server_props.len() > 1 {
+        return Err(EditError::InvalidDocument {
+            format: "JSONC",
+            path: "<jsonc>".to_owned(),
+            detail: format!("duplicate '{key}' key in JSONC object"),
+        });
+    }
+    let Some(prop) = server_props.into_iter().next() else {
+        return Ok(None);
+    };
+    let Some(obj) = prop.object_value() else {
+        return Err(EditError::InvalidDocument {
+            format: "JSONC",
+            path: "<jsonc>".to_owned(),
+            detail: format!("'{key}' exists but is not an object"),
+        });
+    };
+    Ok(Some(obj))
+}
+
 fn lookup_jsonc_servers_readonly(
     root_obj: &CstObject,
-    v2_servers_wrapper: bool,
+    layout: JsoncMcpLayout,
 ) -> Result<Option<CstObject>, EditError> {
-    if v2_servers_wrapper {
-        let mcp_props: Vec<_> = root_obj
-            .properties()
-            .into_iter()
-            .filter(|p| p.name().and_then(|n| n.decoded_value().ok()).as_deref() == Some("mcp"))
-            .collect();
-        if mcp_props.len() > 1 {
-            return Err(EditError::InvalidDocument {
-                format: "JSONC",
-                path: "<jsonc>".to_owned(),
-                detail: "duplicate 'mcp' key in JSONC object".to_owned(),
-            });
+    match layout {
+        JsoncMcpLayout::OpenCodeV2 => {
+            let Some(mcp_obj) = lookup_jsonc_top_key_readonly(root_obj, "mcp")? else {
+                return Ok(None);
+            };
+            let server_props: Vec<_> = mcp_obj
+                .properties()
+                .into_iter()
+                .filter(|p| {
+                    p.name().and_then(|n| n.decoded_value().ok()).as_deref() == Some("servers")
+                })
+                .collect();
+            if server_props.len() > 1 {
+                return Err(EditError::InvalidDocument {
+                    format: "JSONC",
+                    path: "<jsonc>".to_owned(),
+                    detail: "duplicate 'mcp.servers' key in JSONC object".to_owned(),
+                });
+            }
+            let Some(servers_prop) = server_props.into_iter().next() else {
+                return Ok(None);
+            };
+            let Some(servers_obj) = servers_prop.object_value() else {
+                return Err(EditError::InvalidDocument {
+                    format: "JSONC",
+                    path: "<jsonc>".to_owned(),
+                    detail: "'mcp.servers' exists but is not an object".to_owned(),
+                });
+            };
+            Ok(Some(servers_obj))
         }
-        let Some(mcp_prop) = mcp_props.into_iter().next() else {
-            return Ok(None);
-        };
-        let Some(mcp_obj) = mcp_prop.object_value() else {
-            return Err(EditError::InvalidDocument {
-                format: "JSONC",
-                path: "<jsonc>".to_owned(),
-                detail: "'mcp' exists but is not an object".to_owned(),
-            });
-        };
-        let server_props: Vec<_> = mcp_obj
-            .properties()
-            .into_iter()
-            .filter(|p| p.name().and_then(|n| n.decoded_value().ok()).as_deref() == Some("servers"))
-            .collect();
-        if server_props.len() > 1 {
-            return Err(EditError::InvalidDocument {
-                format: "JSONC",
-                path: "<jsonc>".to_owned(),
-                detail: "duplicate 'mcp.servers' key in JSONC object".to_owned(),
-            });
-        }
-        let Some(servers_prop) = server_props.into_iter().next() else {
-            return Ok(None);
-        };
-        let Some(servers_obj) = servers_prop.object_value() else {
-            return Err(EditError::InvalidDocument {
-                format: "JSONC",
-                path: "<jsonc>".to_owned(),
-                detail: "'mcp.servers' exists but is not an object".to_owned(),
-            });
-        };
-        Ok(Some(servers_obj))
-    } else {
-        let server_props: Vec<_> = root_obj
-            .properties()
-            .into_iter()
-            .filter(|p| {
-                p.name().and_then(|n| n.decoded_value().ok()).as_deref() == Some("mcpServers")
-            })
-            .collect();
-        if server_props.len() > 1 {
-            return Err(EditError::InvalidDocument {
-                format: "JSONC",
-                path: "<jsonc>".to_owned(),
-                detail: "duplicate 'mcpServers' key in JSONC object".to_owned(),
-            });
-        }
-        let Some(prop) = server_props.into_iter().next() else {
-            return Ok(None);
-        };
-        let Some(obj) = prop.object_value() else {
-            return Err(EditError::InvalidDocument {
-                format: "JSONC",
-                path: "<jsonc>".to_owned(),
-                detail: "'mcpServers' exists but is not an object".to_owned(),
-            });
-        };
-        Ok(Some(obj))
+        JsoncMcpLayout::McpServers => lookup_jsonc_top_key_readonly(root_obj, "mcpServers"),
+        JsoncMcpLayout::AmpMcpServers => lookup_jsonc_top_key_readonly(root_obj, "amp.mcpServers"),
     }
 }
 
@@ -1623,7 +1643,7 @@ fn ensure_jsonc_child_object(parent: &CstObject, key: &str) -> Result<CstObject,
 pub fn jsonc_inspect_mcp(
     raw: Option<&str>,
     server_name: &str,
-    v2_servers_wrapper: bool,
+    layout: JsoncMcpLayout,
 ) -> Result<ExistingMcpEntry, EditError> {
     let Some(source) = raw else {
         return Ok(ExistingMcpEntry::Absent);
@@ -1644,7 +1664,7 @@ pub fn jsonc_inspect_mcp(
             detail: "root JSONC value must be an object".to_owned(),
         });
     };
-    let Some(servers_obj) = lookup_jsonc_servers_readonly(&root_obj, v2_servers_wrapper)? else {
+    let Some(servers_obj) = lookup_jsonc_servers_readonly(&root_obj, layout)? else {
         return Ok(ExistingMcpEntry::Absent);
     };
     let Some(prop) = find_unique_cst_property(&servers_obj, server_name, "JSONC")? else {
@@ -1663,19 +1683,25 @@ pub fn jsonc_inspect_mcp(
                 detail: err.to_string(),
             }
         })?;
-    if v2_servers_wrapper {
-        Ok(parse_managed_opencode_value(&parsed))
-    } else {
-        Ok(parse_managed_standard_value(&parsed))
+    let mut entry = match layout {
+        JsoncMcpLayout::OpenCodeV2 => parse_managed_opencode_value(&parsed),
+        JsoncMcpLayout::McpServers | JsoncMcpLayout::AmpMcpServers => {
+            parse_managed_standard_value(&parsed)
+        }
+    };
+    if let ExistingMcpEntry::Managed(state) = &mut entry {
+        let (v2_servers_wrapper, amp_mcp_key) = layout.to_flags();
+        state.v2_servers_wrapper = v2_servers_wrapper;
+        state.jsonc_container = amp_mcp_key.then_some(JsoncMcpLayout::AmpMcpServers);
     }
+    Ok(entry)
 }
 
 /// Set or update an MCP server in a JSONC document using `jsonc-parser`'s CST so line/block
 /// comments, trailing commas, and unrelated properties stay intact.
 ///
-/// When `v2_servers_wrapper` is `true` (`OpenCode`), edits `mcp.servers.<name>` using
-/// `type: "local" | "remote"` and `{env:VAR}` syntax. When `false` (Copilot), edits
-/// `mcpServers.<name>`. Returns `Ok(None)` when already converged.
+/// Selects the container path (`mcp.servers`, `mcpServers`, or `"amp.mcpServers"`) and schema
+/// according to `layout`. Returns `Ok(None)` when already converged.
 ///
 /// # Errors
 ///
@@ -1686,15 +1712,16 @@ pub fn jsonc_set_mcp(
     server_name: &str,
     spec: &McpSpecTransport,
     enabled: bool,
-    v2_servers_wrapper: bool,
+    layout: JsoncMcpLayout,
 ) -> Result<Option<String>, EditError> {
     let mode = EnabledWriteMode::DefaultPolicy(enabled);
-    let desired_val = if v2_servers_wrapper {
-        build_opencode_mcp_value(spec, mode)
-    } else {
-        build_standard_mcp_value(spec, None, mode, false)
+    let desired_val = match layout {
+        JsoncMcpLayout::OpenCodeV2 => build_opencode_mcp_value(spec, mode),
+        JsoncMcpLayout::McpServers | JsoncMcpLayout::AmpMcpServers => {
+            build_standard_mcp_value(spec, None, mode, false)
+        }
     };
-    jsonc_write_value(raw, server_name, &desired_val, v2_servers_wrapper)
+    jsonc_write_value(raw, server_name, &desired_val, layout)
 }
 
 /// Restore a previously Instep-owned JSONC MCP server entry during rollback while preserving
@@ -1708,20 +1735,22 @@ pub fn jsonc_restore_managed_mcp(
     server_name: &str,
     state: &ManagedMcpState,
 ) -> Result<Option<String>, EditError> {
+    let layout = state.jsonc_layout()?;
     let mode = EnabledWriteMode::Exact(state.explicit_enabled);
-    let desired_val = if state.v2_servers_wrapper {
-        build_opencode_mcp_value(&state.spec, mode)
-    } else {
-        build_standard_mcp_value(&state.spec, state.exposure, mode, state.use_server_url)
+    let desired_val = match layout {
+        JsoncMcpLayout::OpenCodeV2 => build_opencode_mcp_value(&state.spec, mode),
+        JsoncMcpLayout::McpServers | JsoncMcpLayout::AmpMcpServers => {
+            build_standard_mcp_value(&state.spec, state.exposure, mode, state.use_server_url)
+        }
     };
-    jsonc_write_value(raw, server_name, &desired_val, state.v2_servers_wrapper)
+    jsonc_write_value(raw, server_name, &desired_val, layout)
 }
 
 fn jsonc_write_value(
     raw: Option<&str>,
     server_name: &str,
     desired_val: &Value,
-    v2_servers_wrapper: bool,
+    layout: JsoncMcpLayout,
 ) -> Result<Option<String>, EditError> {
     let opts = jsonc_parse_options();
     let initial = match raw {
@@ -1741,7 +1770,7 @@ fn jsonc_write_value(
         });
     };
 
-    if let Some(servers_obj) = lookup_jsonc_servers_readonly(&root_obj, v2_servers_wrapper)?
+    if let Some(servers_obj) = lookup_jsonc_servers_readonly(&root_obj, layout)?
         && let Some(prop) = find_unique_cst_property(&servers_obj, server_name, "JSONC")?
         && let Some(val_node) = prop.value()
     {
@@ -1752,11 +1781,13 @@ fn jsonc_write_value(
         }
     }
 
-    let servers_obj = if v2_servers_wrapper {
-        let mcp_obj = ensure_jsonc_child_object(&root_obj, "mcp")?;
-        ensure_jsonc_child_object(&mcp_obj, "servers")?
-    } else {
-        ensure_jsonc_child_object(&root_obj, "mcpServers")?
+    let servers_obj = match layout {
+        JsoncMcpLayout::OpenCodeV2 => {
+            let mcp_obj = ensure_jsonc_child_object(&root_obj, "mcp")?;
+            ensure_jsonc_child_object(&mcp_obj, "servers")?
+        }
+        JsoncMcpLayout::McpServers => ensure_jsonc_child_object(&root_obj, "mcpServers")?,
+        JsoncMcpLayout::AmpMcpServers => ensure_jsonc_child_object(&root_obj, "amp.mcpServers")?,
     };
 
     let desired_cst = serde_value_to_cst(desired_val);
@@ -1783,7 +1814,7 @@ fn jsonc_write_value(
 pub fn jsonc_remove_mcp(
     raw: Option<&str>,
     server_name: &str,
-    v2_servers_wrapper: bool,
+    layout: JsoncMcpLayout,
 ) -> Result<Option<String>, EditError> {
     let Some(source) = raw else {
         return Ok(None);
@@ -1804,7 +1835,7 @@ pub fn jsonc_remove_mcp(
             detail: "root JSONC value must be an object".to_owned(),
         });
     };
-    let Some(servers_obj) = lookup_jsonc_servers_readonly(&root_obj, v2_servers_wrapper)? else {
+    let Some(servers_obj) = lookup_jsonc_servers_readonly(&root_obj, layout)? else {
         return Ok(None);
     };
     let Some(prop) = find_unique_cst_property(&servers_obj, server_name, "JSONC")? else {
@@ -1816,7 +1847,7 @@ pub fn jsonc_remove_mcp(
 
 /// Returns `true` if a rendered JSONC document has no comments and only empty MCP containers.
 #[must_use]
-pub fn jsonc_doc_is_effectively_empty(rendered: &str, v2_servers_wrapper: bool) -> bool {
+pub fn jsonc_doc_is_effectively_empty(rendered: &str, layout: JsoncMcpLayout) -> bool {
     if rendered.contains("//") || rendered.contains("/*") {
         return false;
     }
@@ -1831,21 +1862,27 @@ pub fn jsonc_doc_is_effectively_empty(rendered: &str, v2_servers_wrapper: bool) 
     if root.len() != 1 {
         return false;
     }
-    if v2_servers_wrapper {
-        root.get("mcp")
+    match layout {
+        JsoncMcpLayout::OpenCodeV2 => {
+            root.get("mcp")
+                .and_then(Value::as_object)
+                .is_some_and(|mcp| {
+                    mcp.is_empty()
+                        || (mcp.len() == 1
+                            && mcp
+                                .get("servers")
+                                .and_then(Value::as_object)
+                                .is_some_and(Map::is_empty))
+                })
+        }
+        JsoncMcpLayout::McpServers => root
+            .get("mcpServers")
             .and_then(Value::as_object)
-            .is_some_and(|mcp| {
-                mcp.is_empty()
-                    || (mcp.len() == 1
-                        && mcp
-                            .get("servers")
-                            .and_then(Value::as_object)
-                            .is_some_and(Map::is_empty))
-            })
-    } else {
-        root.get("mcpServers")
+            .is_some_and(Map::is_empty),
+        JsoncMcpLayout::AmpMcpServers => root
+            .get("amp.mcpServers")
             .and_then(Value::as_object)
-            .is_some_and(Map::is_empty)
+            .is_some_and(Map::is_empty),
     }
 }
 

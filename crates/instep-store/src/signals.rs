@@ -39,7 +39,7 @@ impl Patterns {
             Regex::new(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\x{e0000}-\x{e007f}]")?;
         let credential = Regex::new(concat!(
             r"(?ix)\bauth\.json\b|\.credentials\.json\b|\bantigravity-oauth-token\b|",
-            r"\bmcp-auth\.json\b|\.envrc\b|\.(?:ssh|aws|gnupg|kube)[/\\]|",
+            r"\bmcp-auth\.json\b|\bsecrets\.json\b|\.envrc\b|\.(?:ssh|aws|gnupg|kube)[/\\]|",
             r"\bsecurity\s+find-generic-password\b|\bkeychain\b",
         ))?;
         let runner = Regex::new(concat!(

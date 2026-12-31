@@ -20,9 +20,9 @@ pub use manifest::{
     explain_layered_resource, parse_manifest_toml, resolve_layers,
 };
 pub use plan::{
-    LEDGER_SCHEMA_V1, OwnedKind, OwnedPath, OwnershipLedger, PLAN_SCHEMA_V1, PlanOp, PlanPaths,
-    PlanSkip, ProjectionPlan, TX_SCHEMA_V1, build_plan, compat_ledger_key, is_absolute_plan_path,
-    is_reserved_skill_path, mcp_ledger_key, normalize_plan_path,
+    JsoncMcpLayout, LEDGER_SCHEMA_V1, OwnedKind, OwnedPath, OwnershipLedger, PLAN_SCHEMA_V1,
+    PlanOp, PlanPaths, PlanSkip, ProjectionPlan, TX_SCHEMA_V1, build_plan, compat_ledger_key,
+    is_absolute_plan_path, is_reserved_skill_path, mcp_ledger_key, normalize_plan_path,
 };
 
 /// Schema identifier for portable host receipts.
@@ -33,6 +33,9 @@ pub const SCAN_SCHEMA_V1: &str = "instep.scan/v1";
 
 /// Skill body line ceiling flagged as an activation-weight outlier.
 pub const SKILL_BODY_LINE_CEILING: u64 = 500;
+
+/// Hosted skill count ceiling enforced by Amp CLI (`amp clone user-skills`).
+pub const AMP_HOSTED_SKILL_CEILING: u64 = 200;
 
 /// Supported coding-agent harnesses.
 #[derive(
@@ -49,11 +52,13 @@ pub enum HarnessId {
     Copilot,
     Grok,
     Cursor,
+    Amp,
+    T3Code,
 }
 
 impl HarnessId {
     /// All supported harnesses in canonical display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Antigravity,
@@ -62,6 +67,8 @@ impl HarnessId {
         Self::Copilot,
         Self::Grok,
         Self::Cursor,
+        Self::Amp,
+        Self::T3Code,
     ];
 
     /// Stable machine-readable slug.
@@ -76,6 +83,8 @@ impl HarnessId {
             Self::Copilot => "copilot",
             Self::Grok => "grok",
             Self::Cursor => "cursor",
+            Self::Amp => "amp",
+            Self::T3Code => "t3-code",
         }
     }
 
@@ -91,6 +100,8 @@ impl HarnessId {
             Self::Copilot => "Copilot CLI",
             Self::Grok => "Grok Build",
             Self::Cursor => "Cursor",
+            Self::Amp => "Amp CLI",
+            Self::T3Code => "T3 Code",
         }
     }
 
@@ -105,6 +116,8 @@ impl HarnessId {
                 | Self::Copilot
                 | Self::Grok
                 | Self::Antigravity
+                | Self::Amp
+                | Self::T3Code
         )
     }
 
@@ -135,7 +148,7 @@ impl fmt::Display for ParseHarnessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown harness '{}'; expected one of: claude, codex, antigravity (agy), pi, opencode, copilot, grok, cursor",
+            "unknown harness '{}'; expected one of: claude, codex, antigravity (agy), pi, opencode, copilot, grok, cursor, amp, t3-code (t3)",
             self.0
         )
     }
@@ -156,6 +169,8 @@ impl FromStr for HarnessId {
             "copilot" => Ok(Self::Copilot),
             "grok" => Ok(Self::Grok),
             "cursor" => Ok(Self::Cursor),
+            "amp" | "amp-cli" => Ok(Self::Amp),
+            "t3" | "t3-code" | "t3code" => Ok(Self::T3Code),
             other => Err(ParseHarnessError(other.to_owned())),
         }
     }
@@ -258,6 +273,9 @@ pub enum FindingKind {
     ScriptPayload,
     UnpinnedRunner,
     OversizedSkill,
+    HostedSkillCeiling,
+    ProviderSkillDiscrepancy,
+    DuplicateMcpOwnership,
 }
 
 impl FindingKind {
@@ -275,6 +293,9 @@ impl FindingKind {
             Self::ScriptPayload => "SCRIPT",
             Self::UnpinnedRunner => "UNPINNED",
             Self::OversizedSkill => "SIZE",
+            Self::HostedSkillCeiling => "CEILING",
+            Self::ProviderSkillDiscrepancy => "PROVIDER",
+            Self::DuplicateMcpOwnership => "DUP-MCP",
         }
     }
 
@@ -293,6 +314,9 @@ impl FindingKind {
             Self::ScriptPayload => "script_payload",
             Self::UnpinnedRunner => "unpinned_runner",
             Self::OversizedSkill => "oversized_skill",
+            Self::HostedSkillCeiling => "hosted_skill_ceiling",
+            Self::ProviderSkillDiscrepancy => "provider_skill_discrepancy",
+            Self::DuplicateMcpOwnership => "duplicate_mcp_ownership",
         }
     }
 }
@@ -371,6 +395,8 @@ pub struct HarnessSnapshot {
     pub dedicated_skills: BTreeSet<String>,
     #[serde(default)]
     pub dedicated_only_skills: Vec<SkillEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_overrides: Vec<SkillEntry>,
     pub reserved_dirs: BTreeSet<String>,
     pub broken_skill_links: Vec<String>,
     pub mcp_servers: Vec<McpServerEntry>,
@@ -688,6 +714,31 @@ fn inspect_shared_skills(
     stats
 }
 
+fn collect_amp_ceiling_finding(
+    hs: &HarnessSnapshot,
+    shared_names: &BTreeSet<&str>,
+    findings: &mut Vec<Finding>,
+) {
+    let total_amp_skills = u64::try_from(shared_names.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(hs.dedicated_only_skills.len()).unwrap_or(u64::MAX));
+    if total_amp_skills > AMP_HOSTED_SKILL_CEILING {
+        findings.push(Finding {
+            severity: Severity::Medium,
+            kind: FindingKind::HostedSkillCeiling,
+            harness: Some(HarnessId::Amp),
+            resource: "${HOME}/.config/amp".to_owned(),
+            summary: format!(
+                "Amp CLI discovers {total_amp_skills} skills, exceeding the {AMP_HOSTED_SKILL_CEILING}-skill hosted repo ceiling"
+            ),
+            evidence: EvidenceGrade::OnDisk,
+            next_action:
+                "scope or reduce skills to 200 or fewer before publishing with `amp clone user-skills`"
+                    .to_owned(),
+        });
+    }
+}
+
 fn collect_harness_findings(
     hs: &HarnessSnapshot,
     shared_names: &BTreeSet<&str>,
@@ -781,6 +832,10 @@ fn collect_harness_findings(
         }
     }
 
+    if hs.detected && !skills_unreadable && hs.harness == HarnessId::Amp {
+        collect_amp_ceiling_finding(hs, shared_names, findings);
+    }
+
     instructions_bytes
 }
 
@@ -789,6 +844,37 @@ struct HarnessSkillWeights {
     auto_bytes: u64,
     manual_count: u64,
     manual_risk_bytes: u64,
+}
+
+fn compute_native_shared_skill_weights(
+    shared_skills: &[SkillEntry],
+    skill_overrides: &[SkillEntry],
+    stats: &SkillStats,
+) -> (u64, u64, u64) {
+    if skill_overrides.is_empty() {
+        return (
+            stats.auto_count,
+            stats.auto_frontmatter_bytes,
+            stats.manual_count,
+        );
+    }
+    let overrides: BTreeMap<&str, &SkillEntry> = skill_overrides
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let mut eff_auto_count = 0_u64;
+    let mut eff_auto_bytes = 0_u64;
+    let mut eff_manual_count = 0_u64;
+    for skill in shared_skills {
+        let effective = overrides.get(skill.name.as_str()).copied().unwrap_or(skill);
+        if effective.manual_only {
+            eff_manual_count = eff_manual_count.saturating_add(1);
+        } else {
+            eff_auto_count = eff_auto_count.saturating_add(1);
+            eff_auto_bytes = eff_auto_bytes.saturating_add(effective.frontmatter_bytes);
+        }
+    }
+    (eff_auto_count, eff_auto_bytes, eff_manual_count)
 }
 
 fn compute_harness_skill_weights(
@@ -826,12 +912,17 @@ fn compute_harness_skill_weights(
     )
     .unwrap_or(u64::MAX);
 
-    let (auto_count, auto_bytes) = if hs.harness.reads_shared_skills_natively() {
+    let (auto_count, auto_bytes, shared_manual_count) = if hs.harness.reads_shared_skills_natively()
+    {
+        let (eff_auto, eff_bytes, eff_manual) = compute_native_shared_skill_weights(
+            &snapshot.shared_skills,
+            &hs.skill_overrides,
+            stats,
+        );
         (
-            stats.auto_count.saturating_add(dedicated_auto_count),
-            stats
-                .auto_frontmatter_bytes
-                .saturating_add(dedicated_auto_bytes),
+            eff_auto.saturating_add(dedicated_auto_count),
+            eff_bytes.saturating_add(dedicated_auto_bytes),
+            eff_manual,
         )
     } else {
         let count = u64::try_from(
@@ -851,10 +942,24 @@ fn compute_harness_skill_weights(
         (
             count.saturating_add(dedicated_auto_count),
             bytes.saturating_add(dedicated_auto_bytes),
+            stats.manual_count,
         )
     };
 
-    let manual_risk_bytes = match hs.harness {
+    HarnessSkillWeights {
+        auto_count,
+        auto_bytes,
+        manual_count: shared_manual_count.saturating_add(dedicated_manual_count),
+        manual_risk_bytes: compute_manual_risk_bytes(snapshot, hs, stats),
+    }
+}
+
+fn compute_manual_risk_bytes(
+    snapshot: &HostSnapshot,
+    hs: &HarnessSnapshot,
+    stats: &SkillStats,
+) -> u64 {
+    match hs.harness {
         HarnessId::Codex => {
             let shared_risk: u64 = snapshot
                 .shared_skills
@@ -881,14 +986,12 @@ fn compute_harness_skill_weights(
                 .manual_frontmatter_bytes
                 .saturating_add(dedicated_manual_bytes)
         }
-        HarnessId::Claude | HarnessId::Antigravity | HarnessId::Pi | HarnessId::Copilot => 0,
-    };
-
-    HarnessSkillWeights {
-        auto_count,
-        auto_bytes,
-        manual_count: stats.manual_count.saturating_add(dedicated_manual_count),
-        manual_risk_bytes,
+        HarnessId::Claude
+        | HarnessId::Antigravity
+        | HarnessId::Pi
+        | HarnessId::Copilot
+        | HarnessId::Amp
+        | HarnessId::T3Code => 0,
     }
 }
 
@@ -1020,6 +1123,30 @@ pub fn diagnose(snapshot: &HostSnapshot) -> ScanReport {
     }
 }
 
+fn explain_native_shared_skill_note(
+    harness: HarnessId,
+    skill: &SkillEntry,
+    has_dedicated: bool,
+) -> &'static str {
+    if harness == HarnessId::Codex && skill.manual_only && !skill.has_codex_manual_policy {
+        "reads ~/.agents/skills natively, but missing Codex agents/openai.yaml policy.allow_implicit_invocation: false"
+    } else if harness == HarnessId::Amp {
+        if has_dedicated {
+            "present in a higher-precedence Amp skill directory (project/ancestor, ~/.config/amp/skills, ~/.config/agents/skills, or ~/.claude/skills)"
+        } else {
+            "reads ~/.agents/skills natively (Amp tiered skill discovery)"
+        }
+    } else if harness == HarnessId::T3Code {
+        if has_dedicated {
+            "present in ~/.t3/skills and ~/.agents/skills (availability depends on active provider)"
+        } else {
+            "reads ~/.agents/skills via T3 Code providers (verify per-provider links for Claude/Antigravity)"
+        }
+    } else {
+        "reads ~/.agents/skills natively (not yet natively probed)"
+    }
+}
+
 fn explain_harness_row(
     hs: &HarnessSnapshot,
     resource: &str,
@@ -1068,14 +1195,7 @@ fn explain_harness_row(
                 )
             }
         } else if hs.harness.reads_shared_skills_natively() {
-            let note = if hs.harness == HarnessId::Codex
-                && skill.manual_only
-                && !skill.has_codex_manual_policy
-            {
-                "reads ~/.agents/skills natively, but missing Codex agents/openai.yaml policy.allow_implicit_invocation: false"
-            } else {
-                "reads ~/.agents/skills natively (not yet natively probed)"
-            };
+            let note = explain_native_shared_skill_note(hs.harness, skill, has_dedicated);
             (EvidenceGrade::OnDisk, note.to_owned())
         } else if has_dedicated {
             (

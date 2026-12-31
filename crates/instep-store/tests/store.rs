@@ -215,6 +215,7 @@ fn collisions_are_scoped_to_siblings() -> TestResult {
 fn rejects_protected_names_before_inspection() -> TestResult {
     for name in [
         "auth.json",
+        "secrets.json",
         ".env.test",
         ".aws/config",
         ".claude.json",
@@ -468,6 +469,7 @@ fn credential_references_are_detected_without_opening_targets() -> TestResult {
         ".credentials.json",
         "antigravity-oauth-token",
         "mcp-auth.json",
+        "secrets.json",
         ".envrc",
         ".ssh/id_rsa",
         ".aws/config",

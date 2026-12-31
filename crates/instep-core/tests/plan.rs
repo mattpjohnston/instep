@@ -16,6 +16,7 @@ fn harness_snapshot(harness: HarnessId, detected: bool) -> HarnessSnapshot {
         instructions: Vec::new(),
         dedicated_skills: BTreeSet::new(),
         dedicated_only_skills: Vec::new(),
+        skill_overrides: Vec::new(),
         reserved_dirs: BTreeSet::new(),
         broken_skill_links: Vec::new(),
         mcp_servers: Vec::new(),
@@ -72,13 +73,23 @@ fn assert_expected_mcp_ops(plan: &instep_core::ProjectionPlan) {
     )));
     assert!(plan.ops.iter().any(|op| matches!(
         op,
-        PlanOp::JsoncSetMcp { file, harness: HarnessId::Copilot, v2_servers_wrapper: false, .. }
-            if file == "/opt/custom-copilot/mcp-config.json"
+        PlanOp::JsoncSetMcp {
+            file,
+            harness: HarnessId::Copilot,
+            v2_servers_wrapper: false,
+            amp_mcp_key: false,
+            ..
+        } if file == "/opt/custom-copilot/mcp-config.json"
     )));
     assert!(plan.ops.iter().any(|op| matches!(
         op,
-        PlanOp::JsoncSetMcp { file, harness: HarnessId::OpenCode, v2_servers_wrapper: true, .. }
-            if file == "/home/dev/.config/opencode/opencode.json"
+        PlanOp::JsoncSetMcp {
+            file,
+            harness: HarnessId::OpenCode,
+            v2_servers_wrapper: true,
+            amp_mcp_key: false,
+            ..
+        } if file == "/home/dev/.config/opencode/opencode.json"
     )));
     assert!(plan.ops.iter().any(|op| matches!(
         op,
@@ -168,6 +179,7 @@ claude_rules = false
         pi_agent_dir: Some("/opt/custom-pi".to_owned()),
         copilot_home: Some("/opt/custom-copilot".to_owned()),
         opencode_config: Some("/home/dev/.config/opencode/opencode.json".to_owned()),
+        amp_config: None,
     };
 
     let ledger = OwnershipLedger::empty();
@@ -290,8 +302,13 @@ fn build_plan_prunes_only_ledger_owned_removed_paths_and_keys() -> TestResult {
     )));
     assert!(plan.ops.iter().any(|op| matches!(
         op,
-        PlanOp::JsoncRemoveMcp { file, server_name, v2_servers_wrapper: true, .. }
-            if file == "/home/dev/.config/opencode/opencode.jsonc" && server_name == "old-oc-mcp"
+        PlanOp::JsoncRemoveMcp {
+            file,
+            server_name,
+            v2_servers_wrapper: true,
+            amp_mcp_key: false,
+            ..
+        } if file == "/home/dev/.config/opencode/opencode.jsonc" && server_name == "old-oc-mcp"
     )));
     assert!(
         !plan
@@ -374,6 +391,146 @@ mode = "symlink"
             .skips
             .iter()
             .any(|s| s.reason.contains("cannot be anchored"))
+    );
+    Ok(())
+}
+
+#[test]
+fn build_plan_projects_amp_jsonc_and_avoids_duplicating_t3_code_mcp() -> TestResult {
+    let manifest = parse_manifest_toml(
+        r#"
+schema = "instep.manifest/v1"
+
+[mcp.auto_shared]
+[mcp.auto_shared.transport]
+kind = "http"
+url = "https://docs.example.com/mcp"
+
+[mcp.t3_explicit]
+harnesses = ["t3-code", "amp"]
+[mcp.t3_explicit.transport]
+kind = "stdio"
+command = "/usr/local/bin/mcp-helper"
+env_refs = ["HELPER_TOKEN"]
+"#,
+        "profile.toml",
+    )?;
+    let vars = InterpolationVars::with_home("/home/dev");
+    let resolved = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::Base,
+            label: "profile.toml".to_owned(),
+            manifest,
+        }],
+        &HostFacts::default(),
+        &vars,
+    )?;
+
+    let snapshot = sample_snapshot(
+        &[HarnessId::Claude, HarnessId::Amp, HarnessId::T3Code],
+        Vec::new(),
+    );
+    let mut paths = PlanPaths::with_home("/home/dev");
+    paths.amp_config = Some("/home/dev/.config/amp/settings.jsonc".to_owned());
+
+    let plan = build_plan(&resolved, &snapshot, &OwnershipLedger::empty(), &paths);
+
+    // Auto-targeted MCP projects to Claude and Amp (amp.mcpServers layout), but skips T3 Code
+    // to prevent duplicating MCP ownership across T3 and its underlying providers.
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::JsoncSetMcp {
+            file,
+            harness: HarnessId::Amp,
+            server_name,
+            v2_servers_wrapper: false,
+            amp_mcp_key: true,
+            ..
+        } if file == "/home/dev/.config/amp/settings.jsonc" && server_name == "auto_shared"
+    )));
+    assert!(!plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::JsonKeySliceSetMcp {
+            harness: HarnessId::T3Code,
+            server_name,
+            ..
+        } if server_name == "auto_shared"
+    )));
+    assert!(plan.skips.iter().any(|s| {
+        s.dst == "/home/dev/.t3/userdata/settings.json#mcp:auto_shared"
+            && s.reason.contains("T3 Code")
+    }));
+
+    // Explicit `harnesses = ["t3-code", "amp"]` projects to both Amp and T3 Code settings.json.
+    assert!(plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::JsonKeySliceSetMcp {
+            file,
+            harness: HarnessId::T3Code,
+            server_name,
+            require_cas: false,
+            ..
+        } if file == "/home/dev/.t3/userdata/settings.json" && server_name == "t3_explicit"
+    )));
+    Ok(())
+}
+
+#[test]
+fn t3_auto_target_projects_when_other_detected_providers_are_hands_off() -> TestResult {
+    let manifest = parse_manifest_toml(
+        r#"
+schema = "instep.manifest/v1"
+hands_off = ["${HOME}/.claude.json"]
+
+[mcp.docs]
+[mcp.docs.transport]
+kind = "http"
+url = "https://docs.example.com/mcp"
+"#,
+        "profile.toml",
+    )?;
+    let vars = InterpolationVars::with_home("/home/dev");
+    let resolved = resolve_layers(
+        &[ManifestInput {
+            layer: LayerKind::Base,
+            label: "profile.toml".to_owned(),
+            manifest,
+        }],
+        &HostFacts::default(),
+        &vars,
+    )?;
+
+    let snapshot = sample_snapshot(&[HarnessId::Claude, HarnessId::T3Code], Vec::new());
+    let mut ledger = OwnershipLedger::empty();
+    ledger.managed_keys.insert(
+        "/home/dev/.t3/userdata/settings.json".to_owned(),
+        BTreeSet::from([mcp_ledger_key("docs")]),
+    );
+    let plan = build_plan(
+        &resolved,
+        &snapshot,
+        &ledger,
+        &PlanPaths::with_home("/home/dev"),
+    );
+
+    assert!(
+        plan.ops.iter().any(|op| matches!(
+            op,
+            PlanOp::JsonKeySliceSetMcp {
+                file,
+                harness: HarnessId::T3Code,
+                server_name,
+                ..
+            } if file == "/home/dev/.t3/userdata/settings.json" && server_name == "docs"
+        )),
+        "T3 Code must receive auto-targeted MCP when all other detected providers are hands_off"
+    );
+    assert!(
+        !plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, PlanOp::JsonKeySliceRemoveMcp { .. })),
+        "existing managed T3 Code MCP entry must not be pruned when Claude is hands_off"
     );
     Ok(())
 }

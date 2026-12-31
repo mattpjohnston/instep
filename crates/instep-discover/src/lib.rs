@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod import;
+mod t3_json;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -16,6 +19,11 @@ use instep_core::{
 use serde::Deserialize;
 use thiserror::Error;
 use toml_edit::DocumentMut;
+
+pub use import::{
+    ImportBundle, ImportConflict, ImportConflictKind, ImportError, ImportSummary,
+    import_host_setup, import_host_setup_with_config_dir,
+};
 
 /// Errors returned by read-only discovery.
 #[derive(Debug, Error)]
@@ -62,6 +70,7 @@ const PROTECTED_FILENAMES: &[&str] = &[
     ".credentials.json",
     "antigravity-oauth-token",
     "mcp-auth.json",
+    "secrets.json",
     ".env",
     "id_rsa",
     "id_ed25519",
@@ -167,8 +176,13 @@ pub fn discover_host(options: &DiscoverOptions) -> Result<HostSnapshot, Discover
     let shared_names: BTreeSet<&str> = shared_skills.iter().map(|s| s.name.as_str()).collect();
 
     let mut harnesses = Vec::with_capacity(HarnessId::ALL.len());
+    let mut t3_disabled_skills = Vec::new();
     for harness in HarnessId::ALL {
-        harnesses.push(scan_harness(options, harness, &shared_names, &mut leaks));
+        let (hs, disabled) = scan_harness(options, harness, &shared_names, &mut leaks);
+        if harness == HarnessId::T3Code {
+            t3_disabled_skills = disabled;
+        }
+        harnesses.push(hs);
     }
 
     {
@@ -177,7 +191,13 @@ pub fn discover_host(options: &DiscoverOptions) -> Result<HostSnapshot, Discover
             leaks: &mut leaks,
             gaps: &mut host_gaps,
         };
-        detect_leaks(options, &harnesses, &mut sink);
+        detect_leaks(
+            options,
+            &harnesses,
+            &shared_names,
+            &t3_disabled_skills,
+            &mut sink,
+        );
     }
 
     Ok(HostSnapshot {
@@ -498,6 +518,11 @@ fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
 }
 
 fn safe_read_to_string(path: &Path, home: &Path) -> SafeRead {
+    if let Err(ManifestReadError::ProtectedTarget { resolved, .. }) =
+        check_manifest_mixed_state(path, home)
+    {
+        return SafeRead::Protected { resolved };
+    }
     match check_path_safety(path, home) {
         PathSafety::Missing | PathSafety::BrokenSymlink => SafeRead::Missing,
         PathSafety::Protected { resolved } => SafeRead::Protected { resolved },
@@ -844,6 +869,8 @@ fn harness_config_dir(options: &DiscoverOptions, harness: HarnessId) -> PathBuf 
         HarnessId::Copilot => copilot_root(options),
         HarnessId::Grok => home.join(".grok"),
         HarnessId::Cursor => home.join(".cursor"),
+        HarnessId::Amp => home.join(".config").join("amp"),
+        HarnessId::T3Code => home.join(".t3"),
     }
 }
 
@@ -867,6 +894,8 @@ fn harness_instruction_paths(options: &DiscoverOptions, harness: HarnessId) -> V
         HarnessId::Copilot => vec![copilot_root(options).join("copilot-instructions.md")],
         HarnessId::Grok => vec![home.join(".grok").join("AGENTS.md")],
         HarnessId::Cursor => Vec::new(),
+        HarnessId::Amp => vec![home.join(".config").join("amp").join("AGENTS.md")],
+        HarnessId::T3Code => vec![home.join(".t3").join("AGENTS.md")],
     }
 }
 
@@ -881,6 +910,8 @@ fn harness_skills_dir(options: &DiscoverOptions, harness: HarnessId) -> PathBuf 
         HarnessId::Copilot => copilot_root(options).join("skills"),
         HarnessId::Grok => home.join(".grok").join("skills"),
         HarnessId::Cursor => home.join(".cursor").join("skills"),
+        HarnessId::Amp => home.join(".config").join("amp").join("skills"),
+        HarnessId::T3Code => home.join(".t3").join("skills"),
     }
 }
 
@@ -889,16 +920,18 @@ fn scan_harness(
     harness: HarnessId,
     shared_names: &BTreeSet<&str>,
     leaks: &mut Vec<LeakObservation>,
-) -> HarnessSnapshot {
+) -> (HarnessSnapshot, Vec<String>) {
     let home = &options.home_dir;
     let root = harness_config_dir(options, harness);
 
     let mut instructions = Vec::new();
     let mut dedicated_skills = BTreeSet::new();
     let mut dedicated_only_skills = Vec::new();
+    let mut skill_overrides = Vec::new();
     let mut reserved_dirs = BTreeSet::new();
     let mut broken_skill_links = Vec::new();
     let mut mcp_servers = Vec::new();
+    let mut t3_disabled_skills = Vec::new();
     let mut gaps = Vec::new();
 
     let detected = {
@@ -935,13 +968,30 @@ fn scan_harness(
         }
 
         let skills_root = harness_skills_dir(options, harness);
-        let skill_scan = scan_dedicated_skill_dir(&skills_root, harness, shared_names, &mut sink);
+        let mut skill_scan = if harness == HarnessId::Amp {
+            scan_amp_tiered_skills(options, shared_names, &mut sink)
+        } else {
+            scan_dedicated_skill_dir(&skills_root, harness, shared_names, false, &mut sink)
+        };
+        skill_scan.broken.sort();
+        skill_scan.broken.dedup();
+        skill_scan
+            .dedicated_only
+            .sort_by(|a, b| a.name.cmp(&b.name));
+        skill_scan.overrides.sort_by(|a, b| a.name.cmp(&b.name));
         dedicated_skills = skill_scan.dedicated;
         dedicated_only_skills = skill_scan.dedicated_only;
+        skill_overrides = skill_scan.overrides;
         reserved_dirs = skill_scan.reserved;
         broken_skill_links = skill_scan.broken;
 
-        read_harness_mcp(options, harness, &mut mcp_servers, &mut sink);
+        read_harness_mcp(
+            options,
+            harness,
+            &mut mcp_servers,
+            &mut t3_disabled_skills,
+            &mut sink,
+        );
 
         if harness == HarnessId::Cursor {
             gaps.push(UnverifiedGap {
@@ -955,17 +1005,21 @@ fn scan_harness(
         }
     }
 
-    HarnessSnapshot {
-        harness,
-        detected,
-        instructions,
-        dedicated_skills,
-        dedicated_only_skills,
-        reserved_dirs,
-        broken_skill_links,
-        mcp_servers,
-        gaps,
-    }
+    (
+        HarnessSnapshot {
+            harness,
+            detected,
+            instructions,
+            dedicated_skills,
+            dedicated_only_skills,
+            skill_overrides,
+            reserved_dirs,
+            broken_skill_links,
+            mcp_servers,
+            gaps,
+        },
+        t3_disabled_skills,
+    )
 }
 
 fn inspect_instruction(
@@ -1027,14 +1081,98 @@ fn inspect_instruction(
 struct SkillDirScan {
     dedicated: BTreeSet<String>,
     dedicated_only: Vec<SkillEntry>,
+    overrides: Vec<SkillEntry>,
     reserved: BTreeSet<String>,
     broken: Vec<String>,
+}
+
+fn amp_tiered_skill_dirs(options: &DiscoverOptions) -> Vec<(PathBuf, bool)> {
+    let home_canon = fs::canonicalize(&options.home_dir).ok();
+    let cwd_canon = fs::canonicalize(&options.cwd).ok();
+    let mut dirs = Vec::new();
+    let mut seen_dirs = BTreeSet::new();
+    let mut push_unique = |path: PathBuf, overrides_shared: bool| {
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if seen_dirs.insert(key) {
+            dirs.push((path, overrides_shared));
+        }
+    };
+
+    // Project and ancestor tiers (cwd up to git root, strictly excluding $HOME) override ~/.agents/skills.
+    if cwd_canon != home_canon {
+        let git_root_canon = find_git_root(&options.cwd).and_then(|r| fs::canonicalize(r).ok());
+        let mut cur: Option<&Path> = Some(options.cwd.as_path());
+        while let Some(dir) = cur {
+            let dir_canon = fs::canonicalize(dir).ok();
+            if home_canon.is_some() && dir_canon == home_canon {
+                break;
+            }
+            push_unique(dir.join(".agents").join("skills"), true);
+            push_unique(dir.join(".claude").join("skills"), true);
+            match (&git_root_canon, &dir_canon) {
+                (Some(gr), Some(dc)) if gr == dc => break,
+                (None, _) => break,
+                _ => cur = dir.parent(),
+            }
+        }
+    }
+
+    // User tiers in Amp precedence order: ~/.config/amp/skills and ~/.config/agents/skills sit
+    // above ~/.agents/skills, while ~/.claude/skills sits below ~/.agents/skills.
+    push_unique(
+        options.home_dir.join(".config").join("amp").join("skills"),
+        true,
+    );
+    push_unique(
+        options
+            .home_dir
+            .join(".config")
+            .join("agents")
+            .join("skills"),
+        true,
+    );
+    push_unique(options.home_dir.join(".claude").join("skills"), false);
+    dirs
+}
+
+fn scan_amp_tiered_skills(
+    options: &DiscoverOptions,
+    shared_names: &BTreeSet<&str>,
+    sink: &mut ScanSink<'_>,
+) -> SkillDirScan {
+    let mut combined = SkillDirScan::default();
+    let mut seen_dedicated_only = BTreeSet::new();
+    let mut seen_overrides = BTreeSet::new();
+    for (tier_dir, overrides_shared) in amp_tiered_skill_dirs(options) {
+        let tier_scan = scan_dedicated_skill_dir(
+            &tier_dir,
+            HarnessId::Amp,
+            shared_names,
+            overrides_shared,
+            sink,
+        );
+        combined.reserved.extend(tier_scan.reserved);
+        combined.broken.extend(tier_scan.broken);
+        combined.dedicated.extend(tier_scan.dedicated);
+        for entry in tier_scan.dedicated_only {
+            if seen_dedicated_only.insert(entry.name.clone()) {
+                combined.dedicated_only.push(entry);
+            }
+        }
+        for entry in tier_scan.overrides {
+            if seen_overrides.insert(entry.name.clone()) {
+                combined.overrides.push(entry);
+            }
+        }
+    }
+    combined
 }
 
 fn scan_dedicated_skill_dir(
     root: &Path,
     harness: HarnessId,
     shared_names: &BTreeSet<&str>,
+    capture_shared_overrides: bool,
     sink: &mut ScanSink<'_>,
 ) -> SkillDirScan {
     let mut scan = SkillDirScan::default();
@@ -1097,6 +1235,9 @@ fn scan_dedicated_skill_dir(
         }
 
         let skill_md = path.join("SKILL.md");
+        if !check_not_mixed_state_target(&skill_md, harness, "skills", sink) {
+            continue;
+        }
         match check_path_safety(&skill_md, sink.home) {
             PathSafety::Missing | PathSafety::BrokenSymlink => continue,
             PathSafety::Protected { resolved } => {
@@ -1111,7 +1252,14 @@ fn scan_dedicated_skill_dir(
         }
 
         if shared_names.contains(name) {
-            if skill_md.is_file() {
+            if capture_shared_overrides {
+                if let Some(skill_entry) =
+                    parse_skill_dir(&path, name, Some(harness), "skills", sink)
+                {
+                    scan.dedicated.insert(name.to_owned());
+                    scan.overrides.push(skill_entry);
+                }
+            } else if skill_md.is_file() {
                 scan.dedicated.insert(name.to_owned());
             }
         } else if let Some(skill_entry) =
@@ -1135,15 +1283,15 @@ struct AllowlistedMcpJson {
 
 /// Retains only transport presence flags, never storing command arguments, URLs, or headers.
 #[derive(Debug, Deserialize)]
-struct AllowlistedServer {
+pub(crate) struct AllowlistedServer {
     #[serde(default)]
-    command: Option<serde::de::IgnoredAny>,
+    pub(crate) command: Option<serde::de::IgnoredAny>,
     #[serde(default)]
-    url: Option<serde::de::IgnoredAny>,
+    pub(crate) url: Option<serde::de::IgnoredAny>,
     #[serde(rename = "serverUrl", default)]
-    server_url: Option<serde::de::IgnoredAny>,
-    enabled: Option<bool>,
-    exposure: Option<String>,
+    pub(crate) server_url: Option<serde::de::IgnoredAny>,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) exposure: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1169,10 +1317,34 @@ struct AllowlistedOpenCodeServer {
     enabled: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AllowlistedAmpJson {
+    #[serde(rename = "amp.mcpServers", default)]
+    amp_mcp_servers: BTreeMap<String, AllowlistedServer>,
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: BTreeMap<String, AllowlistedServer>,
+}
+
+fn check_not_mixed_state_target(
+    path: &Path,
+    harness: HarnessId,
+    surface: &str,
+    sink: &mut ScanSink<'_>,
+) -> bool {
+    if let Err(ManifestReadError::ProtectedTarget { resolved, .. }) =
+        check_manifest_mixed_state(path, sink.home)
+    {
+        sink.record_protected(Some(harness), surface, path, &resolved);
+        return false;
+    }
+    true
+}
+
 fn read_harness_mcp(
     options: &DiscoverOptions,
     harness: HarnessId,
     out: &mut Vec<McpServerEntry>,
+    t3_disabled_skills: &mut Vec<String>,
     sink: &mut ScanSink<'_>,
 ) {
     let home = &options.home_dir;
@@ -1231,6 +1403,17 @@ fn read_harness_mcp(
         HarnessId::OpenCode => {
             read_opencode_mcp(out, sink);
         }
+        HarnessId::Amp => {
+            read_amp_mcp(out, sink);
+        }
+        HarnessId::T3Code => {
+            read_t3_settings(
+                &home.join(".t3").join("userdata").join("settings.json"),
+                out,
+                t3_disabled_skills,
+                sink,
+            );
+        }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
 }
@@ -1242,6 +1425,9 @@ fn read_allowlisted_mcp_json(
     out: &mut Vec<McpServerEntry>,
     sink: &mut ScanSink<'_>,
 ) {
+    if harness != HarnessId::Claude && !check_not_mixed_state_target(path, harness, "mcp", sink) {
+        return;
+    }
     match check_path_safety(path, sink.home) {
         PathSafety::Missing | PathSafety::BrokenSymlink => return,
         PathSafety::Protected { resolved } => {
@@ -1309,6 +1495,9 @@ fn read_toml_mcp_servers(
     out: &mut Vec<McpServerEntry>,
     sink: &mut ScanSink<'_>,
 ) {
+    if !check_not_mixed_state_target(path, harness, "mcp", sink) {
+        return;
+    }
     let raw = match safe_read_to_string(path, sink.home) {
         SafeRead::Ok(text) => text,
         SafeRead::Missing => return,
@@ -1378,6 +1567,9 @@ fn read_opencode_mcp(out: &mut Vec<McpServerEntry>, sink: &mut ScanSink<'_>) {
         ..jsonc_parser::ParseOptions::default()
     };
     for path in candidates {
+        if !check_not_mixed_state_target(&path, HarnessId::OpenCode, "mcp", sink) {
+            return;
+        }
         let raw = match safe_read_to_string(&path, sink.home) {
             SafeRead::Ok(text) => text,
             SafeRead::Missing => continue,
@@ -1475,7 +1667,307 @@ fn detect_grok_leaks(sink: &mut ScanSink<'_>) {
     }
 }
 
-fn detect_leaks(options: &DiscoverOptions, harnesses: &[HarnessSnapshot], sink: &mut ScanSink<'_>) {
+fn push_allowlisted_servers(
+    servers: BTreeMap<String, AllowlistedServer>,
+    default_exposure: McpExposure,
+    out: &mut Vec<McpServerEntry>,
+) {
+    for (name, srv) in servers {
+        let transport = if srv.command.is_some() {
+            McpTransport::Stdio
+        } else if srv.url.is_some() || srv.server_url.is_some() {
+            McpTransport::Http
+        } else {
+            McpTransport::Unknown
+        };
+        let exposure = match srv.exposure.as_deref() {
+            Some("direct") => McpExposure::Direct,
+            Some("deferred") => McpExposure::Deferred,
+            Some("codemode") => McpExposure::Codemode,
+            _ => default_exposure,
+        };
+        out.push(McpServerEntry {
+            name,
+            transport,
+            exposure,
+            enabled: srv.enabled.unwrap_or(true),
+        });
+    }
+}
+
+fn read_amp_mcp(out: &mut Vec<McpServerEntry>, sink: &mut ScanSink<'_>) {
+    let candidates = [
+        sink.home.join(".config").join("amp").join("settings.json"),
+        sink.home.join(".config").join("amp").join("settings.jsonc"),
+    ];
+    let parse_opts = jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        ..jsonc_parser::ParseOptions::default()
+    };
+    for path in candidates {
+        if !check_not_mixed_state_target(&path, HarnessId::Amp, "mcp", sink) {
+            return;
+        }
+        let raw = match safe_read_to_string(&path, sink.home) {
+            SafeRead::Ok(text) => text,
+            SafeRead::Missing => continue,
+            SafeRead::Protected { resolved } => {
+                sink.record_protected(Some(HarnessId::Amp), "mcp", &path, &resolved);
+                return;
+            }
+            SafeRead::IoError(err) => {
+                sink.record_read_error(Some(HarnessId::Amp), "mcp", &path, &err);
+                return;
+            }
+        };
+        let parsed = jsonc_parser::parse_to_serde_value(&raw, &parse_opts)
+            .ok()
+            .flatten()
+            .and_then(|val| serde_json::from_value::<AllowlistedAmpJson>(val).ok());
+
+        if let Some(parsed) = parsed {
+            let mut merged = parsed.mcp_servers;
+            merged.extend(parsed.amp_mcp_servers);
+            push_allowlisted_servers(merged, McpExposure::Direct, out);
+        } else {
+            sink.gaps.push(UnverifiedGap {
+                harness: Some(HarnessId::Amp),
+                surface: "mcp".to_owned(),
+                reason: GapReason::ParseError,
+                detail: format!(
+                    "could not parse Amp CLI config {}",
+                    normalize_home_path(&path, sink.home)
+                ),
+            });
+        }
+        return;
+    }
+}
+
+fn read_t3_settings(
+    path: &Path,
+    out: &mut Vec<McpServerEntry>,
+    disabled_out: &mut Vec<String>,
+    sink: &mut ScanSink<'_>,
+) {
+    if !check_not_mixed_state_target(path, HarnessId::T3Code, "mcp", sink) {
+        return;
+    }
+    match check_path_safety(path, sink.home) {
+        PathSafety::Missing | PathSafety::BrokenSymlink => return,
+        PathSafety::Protected { resolved } => {
+            sink.record_protected(Some(HarnessId::T3Code), "mcp", path, &resolved);
+            return;
+        }
+        PathSafety::IoError(err) => {
+            sink.record_read_error(Some(HarnessId::T3Code), "mcp", path, &err);
+            return;
+        }
+        PathSafety::Clean { .. } => {}
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            sink.record_read_error(Some(HarnessId::T3Code), "mcp", path, &e.to_string());
+            return;
+        }
+    };
+    if let Ok(parsed) = t3_json::parse_t3_settings(BufReader::new(file)) {
+        if !parsed.servers.is_empty() {
+            push_allowlisted_servers(parsed.servers, McpExposure::Direct, out);
+        }
+        if parsed.mcp_invalid {
+            sink.gaps.push(UnverifiedGap {
+                harness: Some(HarnessId::T3Code),
+                surface: "mcp".to_owned(),
+                reason: GapReason::ParseError,
+                detail: format!(
+                    "invalid mcpServers field in {}",
+                    normalize_home_path(path, sink.home)
+                ),
+            });
+        }
+        disabled_out.extend(parsed.disabled_skills);
+        if parsed.disabled_skills_invalid {
+            sink.gaps.push(UnverifiedGap {
+                harness: Some(HarnessId::T3Code),
+                surface: "skills".to_owned(),
+                reason: GapReason::ParseError,
+                detail: format!(
+                    "invalid disabledSkills field in {}",
+                    normalize_home_path(path, sink.home)
+                ),
+            });
+        }
+    } else {
+        sink.gaps.push(UnverifiedGap {
+            harness: Some(HarnessId::T3Code),
+            surface: "mcp".to_owned(),
+            reason: GapReason::ParseError,
+            detail: format!(
+                "could not parse MCP JSON file {}",
+                normalize_home_path(path, sink.home)
+            ),
+        });
+    }
+}
+
+fn detect_t3_discrepancies(
+    harnesses: &[HarnessSnapshot],
+    shared_names: &BTreeSet<&str>,
+    t3_disabled_skills: &[String],
+    sink: &mut ScanSink<'_>,
+) {
+    let Some(t3) = harnesses
+        .iter()
+        .find(|h| h.harness == HarnessId::T3Code && h.detected)
+    else {
+        return;
+    };
+
+    for srv in t3.mcp_servers.iter().filter(|m| m.enabled) {
+        let owners: Vec<HarnessId> = harnesses
+            .iter()
+            .filter(|h| h.detected && h.harness != HarnessId::T3Code)
+            .filter(|h| {
+                h.mcp_servers
+                    .iter()
+                    .any(|m| m.enabled && m.name == srv.name)
+            })
+            .map(|h| h.harness)
+            .collect();
+        if let Some(&first_owner) = owners.first() {
+            let labels: Vec<&str> = owners.iter().map(|h| h.display_name()).collect();
+            sink.leaks.push(LeakObservation {
+                kind: FindingKind::DuplicateMcpOwnership,
+                severity: Severity::Medium,
+                consumer: Some(HarnessId::T3Code),
+                source_owner: Some(first_owner),
+                path: format!("${{HOME}}/.t3/userdata/settings.json#mcp:{}", srv.name),
+                bytes: 0,
+                adds_startup_weight: false,
+                summary: format!(
+                    "T3 Code duplicates MCP server '{}' already enabled in {}",
+                    srv.name,
+                    labels.join(", ")
+                ),
+                next_action: format!(
+                    "remove '{}' from ~/.t3/userdata/settings.json or keep ownership in the underlying provider",
+                    srv.name
+                ),
+            });
+        }
+    }
+
+    detect_t3_provider_skill_discrepancies(harnesses, shared_names, t3_disabled_skills, sink);
+}
+
+fn detect_t3_provider_skill_discrepancies(
+    harnesses: &[HarnessSnapshot],
+    shared_names: &BTreeSet<&str>,
+    t3_disabled_skills: &[String],
+    sink: &mut ScanSink<'_>,
+) {
+    for disabled in t3_disabled_skills {
+        if shared_names.contains(disabled.as_str()) {
+            sink.leaks.push(LeakObservation {
+                kind: FindingKind::ProviderSkillDiscrepancy,
+                severity: Severity::Low,
+                consumer: Some(HarnessId::T3Code),
+                source_owner: None,
+                path: format!("${{HOME}}/.t3/userdata/settings.json#disabledSkills:{disabled}"),
+                bytes: 0,
+                adds_startup_weight: false,
+                summary: format!(
+                    "T3 Code disables shared skill '{disabled}' in settings.json while underlying providers still load it"
+                ),
+                next_action: format!(
+                    "remove '{disabled}' from disabledSkills in ~/.t3/userdata/settings.json or restrict the skill across providers"
+                ),
+            });
+        }
+    }
+
+    for provider in harnesses
+        .iter()
+        .filter(|h| h.detected && h.harness != HarnessId::T3Code)
+    {
+        let skills_unreadable = provider.gaps.iter().any(|g| {
+            g.surface == "skills"
+                && matches!(g.reason, GapReason::ReadError | GapReason::ProtectedTarget)
+        });
+        if skills_unreadable {
+            continue;
+        }
+        if provider.harness.requires_dedicated_skill_links()
+            || provider.harness.has_dedicated_skill_mirror()
+        {
+            let missing_count = shared_names
+                .iter()
+                .filter(|name| !provider.dedicated_skills.contains(**name))
+                .count();
+            if missing_count > 0 {
+                sink.leaks.push(LeakObservation {
+                    kind: FindingKind::ProviderSkillDiscrepancy,
+                    severity: Severity::Medium,
+                    consumer: Some(HarnessId::T3Code),
+                    source_owner: Some(provider.harness),
+                    path: format!("${{HOME}}/.t3#provider:{}", provider.harness.as_str()),
+                    bytes: 0,
+                    adds_startup_weight: false,
+                    summary: format!(
+                        "T3 Code sessions backed by {} miss {missing_count} of {} shared skill(s) visible to native providers",
+                        provider.harness.display_name(),
+                        shared_names.len()
+                    ),
+                    next_action: format!(
+                        "run `instep apply` to link missing shared skills into {}",
+                        provider.harness.display_name()
+                    ),
+                });
+            }
+        }
+    }
+
+    let detected_providers: Vec<&HarnessSnapshot> = harnesses
+        .iter()
+        .filter(|h| h.detected && h.harness != HarnessId::T3Code)
+        .collect();
+    if detected_providers.len() >= 2 {
+        for provider in detected_providers {
+            if !provider.dedicated_only_skills.is_empty() {
+                sink.leaks.push(LeakObservation {
+                    kind: FindingKind::ProviderSkillDiscrepancy,
+                    severity: Severity::Low,
+                    consumer: Some(HarnessId::T3Code),
+                    source_owner: Some(provider.harness),
+                    path: format!("${{HOME}}/.t3#dedicated:{}", provider.harness.as_str()),
+                    bytes: 0,
+                    adds_startup_weight: false,
+                    summary: format!(
+                        "{} has {} dedicated-only skill(s) not shared with other T3 Code providers",
+                        provider.harness.display_name(),
+                        provider.dedicated_only_skills.len()
+                    ),
+                    next_action:
+                        "promote shared skills into ~/.agents/skills so T3 Code behaves consistently across providers"
+                            .to_owned(),
+                });
+            }
+        }
+    }
+}
+
+fn detect_leaks(
+    options: &DiscoverOptions,
+    harnesses: &[HarnessSnapshot],
+    shared_names: &BTreeSet<&str>,
+    t3_disabled_skills: &[String],
+    sink: &mut ScanSink<'_>,
+) {
     let home = &options.home_dir;
     let cwd = &options.cwd;
     let is_detected = |id: HarnessId| harnesses.iter().any(|h| h.harness == id && h.detected);
@@ -1543,6 +2035,10 @@ fn detect_leaks(options: &DiscoverOptions, harnesses: &[HarnessSnapshot], sink: 
 
     if is_detected(HarnessId::Claude) {
         detect_project_claude_shadow(cwd, sink);
+    }
+
+    if is_detected(HarnessId::T3Code) {
+        detect_t3_discrepancies(harnesses, shared_names, t3_disabled_skills, sink);
     }
 }
 

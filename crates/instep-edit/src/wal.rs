@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use instep_core::{
-    LEDGER_SCHEMA_V1, McpExposure, McpSpecTransport, OwnedKind, OwnedPath, OwnershipLedger, PlanOp,
-    PlanSkip, ProjectionPlan, TX_SCHEMA_V1, compat_ledger_key, mcp_ledger_key, normalize_plan_path,
+    JsoncMcpLayout, LEDGER_SCHEMA_V1, McpExposure, McpSpecTransport, OwnedKind, OwnedPath,
+    OwnershipLedger, PlanOp, PlanSkip, ProjectionPlan, TX_SCHEMA_V1, compat_ledger_key,
+    mcp_ledger_key, normalize_plan_path,
 };
 use instep_discover::normalize_home_path;
 use schemars::JsonSchema;
@@ -67,6 +68,20 @@ pub enum OpExecState {
     Completed,
 }
 
+fn resolve_jsonc_layout(
+    v2_servers_wrapper: bool,
+    amp_mcp_key: bool,
+) -> Result<JsoncMcpLayout, EditError> {
+    JsoncMcpLayout::from_flags(v2_servers_wrapper, amp_mcp_key).ok_or_else(|| {
+        EditError::InvalidDocument {
+            format: "WAL",
+            path: "<wal>".to_owned(),
+            detail: "invalid JSONC MCP layout: both v2_servers_wrapper and amp_mcp_key are set"
+                .to_owned(),
+        }
+    })
+}
+
 /// Secret-free captured pre-transaction state for a single operation target.
 ///
 /// Never stores raw file blobs, Base64 payloads, or arbitrary JSON values.
@@ -89,6 +104,8 @@ pub enum PreImage {
         server_name: String,
         #[serde(default)]
         v2_servers_wrapper: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        amp_mcp_key: bool,
         #[serde(default)]
         require_cas: bool,
         file_existed: bool,
@@ -134,6 +151,8 @@ pub enum PostState {
         server_name: String,
         #[serde(default)]
         v2_servers_wrapper: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        amp_mcp_key: bool,
     },
     /// TOML compat flag equals `enabled`.
     CompatBool { flag: String, enabled: bool },
@@ -580,29 +599,30 @@ fn execute_config_op(
             spec,
             enabled,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
-        } => exec_jsonc_set_mcp(
-            file,
-            server_name,
-            spec,
-            *enabled,
-            *v2_servers_wrapper,
-            &entry.pre_image,
-            home,
-        ),
+        } => {
+            let layout = resolve_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?;
+            exec_jsonc_set_mcp(
+                file,
+                server_name,
+                spec,
+                *enabled,
+                layout,
+                &entry.pre_image,
+                home,
+            )
+        }
         PlanOp::JsoncRemoveMcp {
             file,
             server_name,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
-        } => exec_jsonc_remove_mcp(
-            file,
-            server_name,
-            *v2_servers_wrapper,
-            &entry.pre_image,
-            home,
-            skipped,
-        ),
+        } => {
+            let layout = resolve_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?;
+            exec_jsonc_remove_mcp(file, server_name, layout, &entry.pre_image, home, skipped)
+        }
         PlanOp::JsonKeySliceSetMcp {
             file,
             server_name,
@@ -998,6 +1018,7 @@ fn exec_toml_remove_mcp(
                 format: ConfigKeyFormat::Toml,
                 server_name: server_name.to_owned(),
                 v2_servers_wrapper: false,
+                amp_mcp_key: false,
             });
         }
         if current != ExistingMcpEntry::Managed(state.clone()) {
@@ -1022,6 +1043,7 @@ fn exec_toml_remove_mcp(
         format: ConfigKeyFormat::Toml,
         server_name: server_name.to_owned(),
         v2_servers_wrapper: false,
+        amp_mcp_key: false,
     })
 }
 
@@ -1053,7 +1075,7 @@ fn exec_jsonc_set_mcp(
     server_name: &str,
     spec: &McpSpecTransport,
     enabled: bool,
-    v2_servers_wrapper: bool,
+    layout: JsoncMcpLayout,
     pre_image: &PreImage,
     home: &Path,
 ) -> Result<PostState, EditError> {
@@ -1062,14 +1084,9 @@ fn exec_jsonc_set_mcp(
     validate_mcp_transport_env_refs(spec)?;
 
     let existing = read_optional_utf8(path, home)?;
-    let final_text = if let Some(updated) = jsonc_set_mcp(
-        existing.as_deref(),
-        server_name,
-        spec,
-        enabled,
-        v2_servers_wrapper,
-    )
-    .map_err(|err| annotate_parse_path(err, path, home))?
+    let final_text = if let Some(updated) =
+        jsonc_set_mcp(existing.as_deref(), server_name, spec, enabled, layout)
+            .map_err(|err| annotate_parse_path(err, path, home))?
     {
         ensure_config_pre_image_still_matches(path, pre_image, home)?;
         atomic_write_bytes(path, updated.as_bytes(), home, false)?;
@@ -1079,7 +1096,7 @@ fn exec_jsonc_set_mcp(
     };
 
     let ExistingMcpEntry::Managed(state) =
-        jsonc_inspect_mcp(Some(&final_text), server_name, v2_servers_wrapper)
+        jsonc_inspect_mcp(Some(&final_text), server_name, layout)
             .map_err(|err| annotate_parse_path(err, path, home))?
     else {
         return Err(EditError::InvalidDocument {
@@ -1098,7 +1115,7 @@ fn exec_jsonc_set_mcp(
 fn exec_jsonc_remove_mcp(
     file: &str,
     server_name: &str,
-    v2_servers_wrapper: bool,
+    layout: JsoncMcpLayout,
     pre_image: &PreImage,
     home: &Path,
     skipped: &mut Vec<PlanSkip>,
@@ -1109,7 +1126,7 @@ fn exec_jsonc_remove_mcp(
     if matches!(pre_image, PreImage::NoOp) {
         let existing = read_optional_utf8(path, home)?;
         if !matches!(
-            jsonc_inspect_mcp(existing.as_deref(), server_name, v2_servers_wrapper)
+            jsonc_inspect_mcp(existing.as_deref(), server_name, layout)
                 .map_err(|err| annotate_parse_path(err, path, home))?,
             ExistingMcpEntry::Absent
         ) {
@@ -1128,13 +1145,15 @@ fn exec_jsonc_remove_mcp(
 
     let existing = read_optional_utf8(path, home)?;
     if let PreImage::ManagedMcp { state, .. } = pre_image {
-        let current = jsonc_inspect_mcp(existing.as_deref(), server_name, v2_servers_wrapper)
+        let current = jsonc_inspect_mcp(existing.as_deref(), server_name, layout)
             .map_err(|err| annotate_parse_path(err, path, home))?;
         if current == ExistingMcpEntry::Absent {
+            let (v2_servers_wrapper, amp_mcp_key) = layout.to_flags();
             return Ok(PostState::McpKeyAbsent {
                 format: ConfigKeyFormat::Jsonc,
                 server_name: server_name.to_owned(),
                 v2_servers_wrapper,
+                amp_mcp_key,
             });
         }
         if current != ExistingMcpEntry::Managed(state.clone()) {
@@ -1150,15 +1169,17 @@ fn exec_jsonc_remove_mcp(
             return Ok(PostState::NoOp);
         }
     }
-    if let Some(updated) = jsonc_remove_mcp(existing.as_deref(), server_name, v2_servers_wrapper)
+    if let Some(updated) = jsonc_remove_mcp(existing.as_deref(), server_name, layout)
         .map_err(|err| annotate_parse_path(err, path, home))?
     {
         atomic_write_bytes(path, updated.as_bytes(), home, false)?;
     }
+    let (v2_servers_wrapper, amp_mcp_key) = layout.to_flags();
     Ok(PostState::McpKeyAbsent {
         format: ConfigKeyFormat::Jsonc,
         server_name: server_name.to_owned(),
         v2_servers_wrapper,
+        amp_mcp_key,
     })
 }
 
@@ -1314,6 +1335,15 @@ fn exec_json_slice_set(
     })
 }
 
+fn absent_json_slice_post_state(server_name: &str) -> PostState {
+    PostState::McpKeyAbsent {
+        format: ConfigKeyFormat::JsonSlice,
+        server_name: server_name.to_owned(),
+        v2_servers_wrapper: false,
+        amp_mcp_key: false,
+    }
+}
+
 fn exec_json_slice_remove(
     ctx: &JsonSliceContext<'_>,
     pre_image: &PreImage,
@@ -1341,19 +1371,11 @@ fn exec_json_slice_remove(
 
     if ctx.require_cas {
         let Some(mut locked) = LockedCasFile::open_and_lock(path, ctx.home)? else {
-            return Ok(PostState::McpKeyAbsent {
-                format: ConfigKeyFormat::JsonSlice,
-                server_name: ctx.server_name.to_owned(),
-                v2_servers_wrapper: false,
-            });
+            return Ok(absent_json_slice_post_state(ctx.server_name));
         };
         let current = inspect_locked_cas_mcp(&mut locked, path, ctx.server_name, ctx.home)?;
         if current == ExistingMcpEntry::Absent {
-            return Ok(PostState::McpKeyAbsent {
-                format: ConfigKeyFormat::JsonSlice,
-                server_name: ctx.server_name.to_owned(),
-                v2_servers_wrapper: false,
-            });
+            return Ok(absent_json_slice_post_state(ctx.server_name));
         }
         if let PreImage::ManagedMcp { state, .. } = pre_image
             && current != ExistingMcpEntry::Managed(state.clone())
@@ -1381,11 +1403,7 @@ fn exec_json_slice_remove(
                 ctx.hooks,
             )?;
         }
-        return Ok(PostState::McpKeyAbsent {
-            format: ConfigKeyFormat::JsonSlice,
-            server_name: ctx.server_name.to_owned(),
-            v2_servers_wrapper: false,
-        });
+        return Ok(absent_json_slice_post_state(ctx.server_name));
     }
 
     let mut preserved_user_edit = false;
@@ -1414,11 +1432,7 @@ fn exec_json_slice_remove(
         });
         return Ok(PostState::NoOp);
     }
-    Ok(PostState::McpKeyAbsent {
-        format: ConfigKeyFormat::JsonSlice,
-        server_name: ctx.server_name.to_owned(),
-        v2_servers_wrapper: false,
-    })
+    Ok(absent_json_slice_post_state(ctx.server_name))
 }
 
 fn write_json_slice(
@@ -1513,13 +1527,25 @@ fn prepare_mcp_op(
             spec,
             ..
         } => (
-            McpPrepareSpec::new(file, server_name, ConfigKeyFormat::Toml, false, false),
+            McpPrepareSpec::new(
+                file,
+                server_name,
+                ConfigKeyFormat::Toml,
+                JsoncMcpLayout::McpServers,
+                false,
+            ),
             Some(spec),
         ),
         PlanOp::TomlRemoveMcp {
             file, server_name, ..
         } => (
-            McpPrepareSpec::new(file, server_name, ConfigKeyFormat::Toml, false, false),
+            McpPrepareSpec::new(
+                file,
+                server_name,
+                ConfigKeyFormat::Toml,
+                JsoncMcpLayout::McpServers,
+                false,
+            ),
             None,
         ),
         PlanOp::JsoncSetMcp {
@@ -1527,32 +1553,28 @@ fn prepare_mcp_op(
             server_name,
             spec,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
-        } => (
-            McpPrepareSpec::new(
-                file,
-                server_name,
-                ConfigKeyFormat::Jsonc,
-                *v2_servers_wrapper,
-                false,
-            ),
-            Some(spec),
-        ),
+        } => {
+            let layout = resolve_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?;
+            (
+                McpPrepareSpec::new(file, server_name, ConfigKeyFormat::Jsonc, layout, false),
+                Some(spec),
+            )
+        }
         PlanOp::JsoncRemoveMcp {
             file,
             server_name,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
-        } => (
-            McpPrepareSpec::new(
-                file,
-                server_name,
-                ConfigKeyFormat::Jsonc,
-                *v2_servers_wrapper,
-                false,
-            ),
-            None,
-        ),
+        } => {
+            let layout = resolve_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?;
+            (
+                McpPrepareSpec::new(file, server_name, ConfigKeyFormat::Jsonc, layout, false),
+                None,
+            )
+        }
         PlanOp::JsonKeySliceSetMcp {
             file,
             server_name,
@@ -1564,7 +1586,7 @@ fn prepare_mcp_op(
                 file,
                 server_name,
                 ConfigKeyFormat::JsonSlice,
-                false,
+                JsoncMcpLayout::McpServers,
                 *require_cas,
             ),
             Some(spec),
@@ -1579,7 +1601,7 @@ fn prepare_mcp_op(
                 file,
                 server_name,
                 ConfigKeyFormat::JsonSlice,
-                false,
+                JsoncMcpLayout::McpServers,
                 *require_cas,
             ),
             None,
@@ -1932,7 +1954,7 @@ struct McpPrepareSpec<'a> {
     file: &'a str,
     server_name: &'a str,
     format: ConfigKeyFormat,
-    v2_servers_wrapper: bool,
+    jsonc_layout: JsoncMcpLayout,
     require_cas: bool,
 }
 
@@ -1941,14 +1963,14 @@ impl<'a> McpPrepareSpec<'a> {
         file: &'a str,
         server_name: &'a str,
         format: ConfigKeyFormat,
-        v2_servers_wrapper: bool,
+        jsonc_layout: JsoncMcpLayout,
         require_cas: bool,
     ) -> Self {
         Self {
             file,
             server_name,
             format,
-            v2_servers_wrapper,
+            jsonc_layout,
             require_cas,
         }
     }
@@ -1974,12 +1996,8 @@ fn inspect_mcp_path_by_format(
         }
         ConfigKeyFormat::Jsonc => {
             let existing = read_optional_utf8(path, home)?;
-            let entry = jsonc_inspect_mcp(
-                existing.as_deref(),
-                spec.server_name,
-                spec.v2_servers_wrapper,
-            )
-            .map_err(|err| annotate_parse_path(err, path, home))?;
+            let entry = jsonc_inspect_mcp(existing.as_deref(), spec.server_name, spec.jsonc_layout)
+                .map_err(|err| annotate_parse_path(err, path, home))?;
             Ok((existing.is_some(), entry))
         }
     }
@@ -2027,13 +2045,17 @@ fn prepare_mcp_set(
     }
 
     let pre_image = match inspected {
-        ExistingMcpEntry::Absent => PreImage::McpKeyAbsent {
-            format: target.format,
-            server_name: target.server_name.to_owned(),
-            v2_servers_wrapper: target.v2_servers_wrapper,
-            require_cas: target.require_cas,
-            file_existed,
-        },
+        ExistingMcpEntry::Absent => {
+            let (v2_servers_wrapper, amp_mcp_key) = target.jsonc_layout.to_flags();
+            PreImage::McpKeyAbsent {
+                format: target.format,
+                server_name: target.server_name.to_owned(),
+                v2_servers_wrapper,
+                amp_mcp_key,
+                require_cas: target.require_cas,
+                file_existed,
+            }
+        }
         ExistingMcpEntry::Managed(state) => {
             if !is_owned {
                 return Err(EditError::Conflict {
@@ -2484,23 +2506,26 @@ fn expected_post_state_for_started(entry: &TxOpRecord) -> Option<PostState> {
             &entry.pre_image,
             ConfigKeyFormat::Toml,
             server_name,
-            false,
+            JsoncMcpLayout::McpServers,
         )),
         PlanOp::JsoncRemoveMcp {
             server_name,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
-        } => Some(expected_removed_mcp_post(
-            &entry.pre_image,
-            ConfigKeyFormat::Jsonc,
-            server_name,
-            *v2_servers_wrapper,
-        )),
+        } => JsoncMcpLayout::from_flags(*v2_servers_wrapper, *amp_mcp_key).map(|layout| {
+            expected_removed_mcp_post(
+                &entry.pre_image,
+                ConfigKeyFormat::Jsonc,
+                server_name,
+                layout,
+            )
+        }),
         PlanOp::JsonKeySliceRemoveMcp { server_name, .. } => Some(expected_removed_mcp_post(
             &entry.pre_image,
             ConfigKeyFormat::JsonSlice,
             server_name,
-            false,
+            JsoncMcpLayout::McpServers,
         )),
         _ => expected_set_mcp_post_state(&entry.op),
     }
@@ -2510,15 +2535,17 @@ fn expected_removed_mcp_post(
     pre_image: &PreImage,
     format: ConfigKeyFormat,
     server_name: &str,
-    v2_servers_wrapper: bool,
+    jsonc_layout: JsoncMcpLayout,
 ) -> PostState {
     if matches!(pre_image, PreImage::NoOp) {
         PostState::NoOp
     } else {
+        let (v2_servers_wrapper, amp_mcp_key) = jsonc_layout.to_flags();
         PostState::McpKeyAbsent {
             format,
             server_name: server_name.to_owned(),
             v2_servers_wrapper,
+            amp_mcp_key,
         }
     }
 }
@@ -2548,12 +2575,13 @@ fn expected_set_mcp_post_state(op: &PlanOp) -> Option<PostState> {
             spec,
             enabled,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
         } => {
-            let rendered =
-                jsonc_set_mcp(None, server_name, spec, *enabled, *v2_servers_wrapper).ok()??;
+            let layout = JsoncMcpLayout::from_flags(*v2_servers_wrapper, *amp_mcp_key)?;
+            let rendered = jsonc_set_mcp(None, server_name, spec, *enabled, layout).ok()??;
             let ExistingMcpEntry::Managed(state) =
-                jsonc_inspect_mcp(Some(&rendered), server_name, *v2_servers_wrapper).ok()?
+                jsonc_inspect_mcp(Some(&rendered), server_name, layout).ok()?
             else {
                 return None;
             };
@@ -2685,7 +2713,7 @@ fn verify_config_post_state(
                 file: &path_to_posix(path),
                 server_name,
                 format: *format,
-                v2_servers_wrapper: state.v2_servers_wrapper,
+                jsonc_layout: state.jsonc_layout()?,
                 require_cas: false,
             };
             let (_, current) = inspect_mcp_path_by_format(&spec, path, home)?;
@@ -2701,12 +2729,13 @@ fn verify_config_post_state(
             format,
             server_name,
             v2_servers_wrapper,
+            amp_mcp_key,
         } => {
             let spec = McpPrepareSpec {
                 file: &path_to_posix(path),
                 server_name,
                 format: *format,
-                v2_servers_wrapper: *v2_servers_wrapper,
+                jsonc_layout: resolve_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?,
                 require_cas: false,
             };
             let (_, current) = inspect_mcp_path_by_format(&spec, path, home)?;
@@ -2755,13 +2784,14 @@ fn disk_matches_pre_image(
             format,
             server_name,
             v2_servers_wrapper,
+            amp_mcp_key,
             ..
         } => {
             let spec = McpPrepareSpec {
                 file: &path_to_posix(path),
                 server_name,
                 format: *format,
-                v2_servers_wrapper: *v2_servers_wrapper,
+                jsonc_layout: resolve_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?,
                 require_cas: false,
             };
             let (_, current) = inspect_mcp_path_by_format(&spec, path, home)?;
@@ -2777,7 +2807,7 @@ fn disk_matches_pre_image(
                 file: &path_to_posix(path),
                 server_name,
                 format: *format,
-                v2_servers_wrapper: state.v2_servers_wrapper,
+                jsonc_layout: state.jsonc_layout()?,
                 require_cas: false,
             };
             let (_, current) = inspect_mcp_path_by_format(&spec, path, home)?;
@@ -2841,17 +2871,21 @@ fn restore_pre_image(entry: &TxOpRecord, home: &Path) -> Result<(), EditError> {
             format,
             server_name,
             v2_servers_wrapper,
+            amp_mcp_key,
             require_cas,
             file_existed,
-        } => restore_mcp_key_absent(
-            path,
-            *format,
-            server_name,
-            *v2_servers_wrapper,
-            *require_cas,
-            *file_existed,
-            home,
-        ),
+        } => {
+            let jsonc_layout = resolve_jsonc_layout(*v2_servers_wrapper, *amp_mcp_key)?;
+            restore_mcp_key_absent(
+                path,
+                *format,
+                server_name,
+                jsonc_layout,
+                *require_cas,
+                *file_existed,
+                home,
+            )
+        }
         PreImage::ManagedMcp {
             format,
             server_name,
@@ -2887,7 +2921,7 @@ fn restore_mcp_key_absent(
     path: &Path,
     format: ConfigKeyFormat,
     server_name: &str,
-    v2_servers_wrapper: bool,
+    jsonc_layout: JsoncMcpLayout,
     require_cas: bool,
     file_existed: bool,
     home: &Path,
@@ -2908,11 +2942,10 @@ fn restore_mcp_key_absent(
         }
         ConfigKeyFormat::Jsonc => {
             let existing = read_optional_utf8(path, home)?;
-            if let Some(updated) =
-                jsonc_remove_mcp(existing.as_deref(), server_name, v2_servers_wrapper)
-                    .map_err(|err| annotate_parse_path(err, path, home))?
+            if let Some(updated) = jsonc_remove_mcp(existing.as_deref(), server_name, jsonc_layout)
+                .map_err(|err| annotate_parse_path(err, path, home))?
             {
-                if !file_existed && jsonc_doc_is_effectively_empty(&updated, v2_servers_wrapper) {
+                if !file_existed && jsonc_doc_is_effectively_empty(&updated, jsonc_layout) {
                     remove_file_if_present(path, home)?;
                 } else {
                     atomic_write_bytes(path, updated.as_bytes(), home, false)?;

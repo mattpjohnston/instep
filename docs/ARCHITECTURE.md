@@ -1,50 +1,55 @@
 # Architecture
 
-Instep separates **observation**, **pure policy/comparison**, and **bounded projection** so every decision is deterministic, testable without live harnesses, and safe to resume after crashes.
+Instep separates observation, pure policy evaluation, structural editing, and content-addressed skill verification so every decision is deterministic, testable without live agents, and safe to resume after crashes.
 
 ## Workspace structure
 
 ```text
 crates/
-├── instep-core/      # Pure types, evidence grades, diagnostics, receipt schema, and host-diff engine (no I/O, clock, or network)
-├── instep-discover/  # Read-only filesystem & allowlist config scanner, path normalizer, and Turn-0 weight estimator
-└── instep-cli/       # CLI argument parsing, calm human tables, JSON output, schema generator, and exit codes
+├── instep-core/      # Pure types, diagnostics, 6-layer L0-L5 manifest resolver, taint lattice, planner, and host-diff engine (no I/O, clock, or network)
+├── instep-discover/  # Read-only filesystem and allowlist config scanner, path normalizer, and `init --import` starter manifest generator
+├── instep-edit/      # Comment-preserving TOML/JSONC writers, strict-JSON key-slice + CAS guard for ~/.claude.json, ownership ledger, and secret-free WAL
+├── instep-store/     # Confined O_NOFOLLOW `agent-tree-v1` SHA-256 tree hashing, `instep.lock/v1` verification, and SEC-001..SEC-010 security diff rules
+└── instep-cli/       # CLI argument parsing, human tables, JSON output, schema generator, and exit codes
 ```
 
-As M1–M3 land, additional crates split cleanly along real boundaries (`instep-store` for canonical tree locking and git fetch, `instep-edit` for comment-preserving `toml_edit`/`jsonc-parser` projection + WAL journal, `instep-probes` for opt-in native CLI and read-only MCP `tools/list` probes, and `instep-sync` for signed pairing and Cloudflare relay transport). No crate is created before it has real code and a distinct dependency boundary.
+Later milestones add `instep-probes` for opt-in native CLI and read-only MCP `tools/list` probes (M2) and `instep-sync` for signed pairing and Cloudflare relay transport (M2 and M3). No crate exists before it owns real code and a distinct dependency boundary.
 
 ## Pure core (`instep-core`)
 
 `instep-core` enforces `#![forbid(unsafe_code)]` and performs zero filesystem reads, process spawns, environment lookups, or network I/O. It owns:
 
-- **Typed identities:** `HarnessId`, `EvidenceGrade`, `GapReason`, `Severity`, `FindingKind`, `ExposureMode`, `TokenEstimate`.
-- **Diagnostics (`diagnose`):** Given an observed `HostSnapshot`, computes deterministic findings:
-  - Protected-target symlink redirects (`ProtectedPathRedirect`) when an inspected path resolves to a protected credential store.
-  - Per-harness skill coverage gaps against the canonical `~/.agents/skills` inventory (`MissingSkill` for Claude; separate `MissingSkillMirror` for Antigravity's optional mirror directory).
-  - Missing Codex manual-invocation sidecars (`agents/openai.yaml`) on skills declaring top-level `disable-model-invocation: true`.
-  - Cross-harness compatibility leaks (Grok inheriting Cursor or Claude rules, Copilot loading `.claude/rules/*.md` from `$HOME`, OpenCode inheriting `~/.claude/skills/synced/` without isolation, and project `CLAUDE.local.md` shadowing `AGENTS.md`).
-  - Supply-chain and hygiene signals (skills containing `scripts/`, unpinned `npx`/`pnpm dlx`/`bunx` `@latest` references, and `SKILL.md` bodies exceeding 500 lines).
-  - Startup Turn-0 weight accounting per harness, keeping `measured`, `estimated`, and `unverified` gaps (including `ProbeNotRun` for enabled MCP servers) strictly separate.
-- **Explanation (`explain`):** Traces a named skill (shared or harness-dedicated) or instruction path fragment across detected harnesses with exact paths and evidence grades.
-- **Normalized receipts (`instep.receipt/v1`):** Versioned, `$HOME`-normalized JSON record suitable for offline comparison and CI archiving, with `public` (identifier-redacted) and `peer` redaction modes.
-- **Host comparison (`compare_receipts`):** Diffs two `instep.receipt/v1` receipts into `unexpected_drift`, `expected_differences`, and `unverified` buckets (catching shared-skill count and auto/manual split drift, instruction path/byte drift, finding-count changes, MCP server drift, and dedicated/missing skill swaps while classifying parse/read/protected gaps and public-redacted identifiers as `unverified` rather than false drift; probe-derived `auth_delta` arrives in M2).
+- **Typed identities.** `HarnessId` (ten clients), `EvidenceGrade`, `GapReason`, `Severity`, `FindingKind`, `McpExposure`, `JsoncMcpLayout`, `LayerKind`, and `Taint`.
+- **Diagnostics (`diagnose`).** Computes deterministic findings from a `HostSnapshot`, including protected-target redirects, missing per-client skill links (`MissingSkill` for Claude, `MissingSkillMirror` for Antigravity), missing Codex manual-invocation sidecars, cross-client rule leaks, Amp CLI's 200-skill hosted ceiling, T3 Code provider skill discrepancies and duplicate MCP ownership, supply-chain hygiene outliers, and Turn-0 byte/token estimates with explicit `ProbeNotRun` gaps for enabled MCP servers.
+- **Six-layer additive manifest resolver (`manifest`).** Resolves `L0 base`, `L1 platform`, `L2 profile`, `L3 local-private`, `L4 repo`, and `L5 repo-local` in deterministic order. Supports closed non-Turing-complete predicates (`os`, `arch`, `distro`, `host`, `profile`, `role`, `harness_installed`, `env_set`, depth-1 `not`), six closed interpolation families (`HOME`, `XDG_*`, `PROFILE_DIR`, `LOCAL_DIR`, `REPO_ROOT`, `BIN:<name>`), a fail-closed `local-only` taint lattice preventing private assets from leaking into tracked layers or repo trees, and strict repository workspace sandboxing for `L4` and `L5`.
+- **Pure projection planner (`plan`).** Builds deterministic `ProjectionPlan` operations (`EnsureSymlink`, `SeedOnceFile`, `WriteCodexManualSidecar`, `TomlSetMcp`, `TomlRemoveMcp`, `TomlSetCompat`, `JsoncSetMcp`, `JsoncRemoveMcp`, `JsonKeySliceSetMcp`, `JsonKeySliceRemoveMcp`, `RemoveManagedPath`) while honoring `hands_off` exclusions, reserved skill directories, repository ownership scopes, and non-duplicating T3 Code MCP defaults.
+- **Receipts and host diff (`to_receipt`, `compare_receipts`).** Exports `$HOME`-normalized `instep.receipt/v1` snapshots in `public` or `peer` redaction modes and classifies cross-host deltas into `unexpected_drift`, `expected_differences`, and `unverified`.
 
-## Discovery and strict native boundaries (`instep-discover`)
+## Discovery and read-only import (`instep-discover`)
 
-`instep-discover` inspects only an explicit allowlist of non-secret global paths (plus project-level `AGENTS.md` / `CLAUDE.local.md` / `CLAUDE.md` shadow detection):
+`instep-discover` reads only an explicit allowlist of non-secret paths:
 
-- **Protected paths actively refused:** `auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, any `.env*` file (including `.envrc`), SSH private keys (`id_rsa`, `id_ed25519`, `id_ecdsa`), key/certificate extensions (`*.pem`, `*.key`, `*.p12`, `*.pfx`), and credential directories (`.ssh/`, `.aws/`, `.gnupg/`, `.kube/`). Every inspected file and directory checks both raw symlink targets and canonical resolution before opening or traversing and refuses redirects to protected targets. Browser profiles, SQLite session histories, OS keychains, and reserved directories (`~/.claude/skills/synced/`, `.system/`, `.trash/`, `.staging/`) are outside the discovery allowlist and are never read in M0.
-- **Allowlist parsing for mixed files:**
-  - JSON MCP configs (including mixed `~/.claude.json`) are parsed via streaming deserialization (`serde_json::from_reader` with `serde::de::IgnoredAny` for command/URL/unrelated fields) so no full-file DOM is constructed and no OAuth, account, header, URL, or command values are retained.
-  - TOML configs (`~/.codex/config.toml`, `~/.grok/config.toml`) and OpenCode JSON/JSONC configs (`opencode.json[c]`) are parsed in memory solely to extract MCP server names, transport/enabled flags, and `[compat.*]` booleans; unrelated sections and raw values are discarded immediately and never stored in snapshots or receipts.
-- **Path normalization:** Host-specific home roots (`/Users/<user>`, `/home/<user>`, `C:\Users\<user>`) normalize to `${HOME}` before entering receipts so macOS, Linux, and Windows machines compare cleanly without false positives.
+- **Protected paths refused before opening.** `auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, `secrets.json`, any `.env*` file (including `.envrc`), SSH private keys (`id_rsa`, `id_ed25519`, `id_ecdsa`), key/certificate extensions (`*.pem`, `*.key`, `*.p12`, `*.pfx`), and credential directories (`.ssh/`, `.aws/`, `.gnupg/`, `.kube/`). Every file and directory checks both raw symlink targets and canonical resolution before opening or traversing.
+- **Allowlist parsing for mixed files.** JSON MCP configs (including `~/.claude.json` and `~/.t3/userdata/settings.json`) stream through `serde_json::from_reader` with `serde::de::IgnoredAny` for unrelated keys and secret-bearing fields. TOML (`config.toml`) and JSONC (`opencode.json[c]`, `~/.config/amp/settings.json[c]`) retain only server names, transport/enabled flags, and `[compat.*]` booleans.
+- **Read-only host importer (`import.rs`).** Powers `instep init --import`. Reads `~/.agents/.skill-lock.json`, git-tracked skill symlinks, instruction symlinks, and client configs without modifying client files. Groups upstream skills by `(sourceUrl, commit)` while preserving renames, collapses git-tracked symlinks into tracked local blocks, routes untracked local skills to `L3` (`local.toml`), rejects credential-bearing URLs and token-injection paths into the conflict queue, queues unmanaged instruction files and existing MCP servers explicitly, and validates generated TOML with `parse_manifest_toml` before returning.
 
-## Planned M1–M3 architecture (data-format seams)
+## Structural edit engine and WAL (`instep-edit`)
 
-The data model is designed from M0 so later milestones require no breaking rewrites:
+`instep-edit` executes planned edits safely and reversibly:
 
-1. **Six-layer additive composition (M1):** `L0 base (git profile.toml)` → `L1 platform (os/arch)` → `L2 profile/role/host` → `L3 local-private (~/.config/instep/local.toml, taint-fenced out of git)` → `L4 repo (.agents/manifest.toml, workspace-sandboxed)` → `L5 repo-local (gitignored)`. Predicates stay closed and non-Turing-complete (`os`, `arch`, `distro`, `host`, `profile`, `role`, `harness_installed`, `env_set`, `not`).
-2. **Comment-preserving edits & ownership ledger (M1):** `toml_edit` for TOML (`~/.codex/config.toml`, `~/.grok/config.toml`) and `jsonc-parser` CST for JSONC (`opencode.jsonc`, Copilot settings). Writes track owned leaves in a local ledger with WAL journal rollback and live-process/CAS guards for `~/.claude.json`.
-3. **Canonical `agent-tree-v1` lockfile & update diff (M1):** Platform-independent SHA-256 tree hash over confined `O_NOFOLLOW` walks (rejecting traversal, escaping symlinks, and APFS/NTFS case collisions), paired with deterministic static risk checks (`SEC-001..SEC-010`) before applying any upstream update.
-4. **Opt-in live probes & MCP schema metering (M1–M2):** Bounded read-only native CLI probes (`grok inspect --json`, `copilot skill/instruction list --json`, `pi mcp list --json`, `codex mcp list --json`, `claude mcp/plugin list`, `agy mcp list`, `opencode debug`) and isolated `initialize` + `tools/list` MCP probing (no `tools/call` serializer, process-group/JobObject teardown).
-5. **Signed pairing & optional Cloudflare sync (M2–M3):** Ed25519 device-signed immutable revision snapshots with TUF-style rollback high-water marks and device-local execution approval records. A `Transport` trait is introduced once a second transport (SSH/Tailscale pairing) lands in M2, followed by an open-source self-hostable Cloudflare Worker (hibernating Durable Objects + D1 + R2) backing both Personal Cloud and Team Fleet Cloud in M3.
+- **Comment-preserving writers.** Uses `toml_edit` for Codex and Grok `config.toml`, `jsonc-parser` CST for OpenCode (`mcp.servers`), Copilot (`mcpServers`), and Amp CLI (`amp.mcpServers`), and strict-JSON CST key-slice edits for `~/.claude.json`, Antigravity (`serverUrl`), Pi, Cursor, and T3 Code.
+- **Mixed-state `~/.claude.json` CAS guard (`cas.rs`).** Acquires a non-blocking exclusive advisory lock (`File::try_lock`), inspects the target server via streaming `IgnoredAny` without buffering unrelated keys on read-only paths, computes 8 KiB streaming SHA-256 fingerprints, and verifies both locked descriptor hash and live `(dev, ino, len, mtime)` before atomic `rename`.
+- **Secret-free WAL journal and ownership ledger (`wal.rs`).** Persists `instep.tx/v1` pre-images containing only env-var references, symlink targets, and digests (never raw file contents or credentials). Tracks owned paths, config keys, managed-key SHA-256 digests, and per-repo ownership scopes in `instep.ledger/v1` so pruning never removes user-edited files or another repository's entries. Supports idempotent `apply --resume` after crashes and post-apply-verified `rollback <txid>`.
+
+## Content-addressed store and security diff (`instep-store`)
+
+`instep-store` pins and audits staged skill trees offline:
+
+- **Confined tree hashing (`walk.rs`, `tree.rs`).** Walks directories via `openat` + `O_NOFOLLOW` on Unix, rejecting symlinks, special files (FIFOs/sockets/devices), protected credential filenames, control characters, Windows reserved names, and APFS/NTFS case collisions. Produces canonical `agent-tree-v1` SHA-256 digests over sorted POSIX paths, executable bits, and raw bytes, plus parsed `SKILL.md` frontmatter metadata (`disable-model-invocation`, `allowed-tools`, decoded description bytes) and `.mcp.json` / `hooks:` digests.
+- **Deterministic lockfile (`lock.rs`).** Reads, validates, writes, and verifies `instep.lock/v1` with credential-free URL checks and 40/64-character hex commit SHA enforcement.
+- **Security diff rules (`diff.rs`, `signals.rs`).** Evaluates `SEC-001` through `SEC-010` across two staged trees and optional git-ref transitions, failing closed on `MEDIUM` and higher findings until explicitly approved.
+
+## Planned M2 and M3 additions
+
+1. **Opt-in live probes and MCP schema metering (M2).** Bounded read-only native CLI probes (`grok`, `copilot`, `pi`, `codex`, `claude`, `agy`, `opencode`) and isolated `initialize` + `tools/list` MCP probing with no `tools/call` serializer and process-group/JobObject teardown.
+2. **Signed pairing and optional Cloudflare sync (M2 and M3).** Ed25519 device-signed immutable revision snapshots with rollback high-water marks and device-local execution approval records. A `Transport` trait lands with SSH/Tailscale pairing in M2, followed by an open-source self-hostable Cloudflare Worker (hibernating Durable Objects, D1, and R2) backing Personal Cloud and Team Fleet Cloud in M3.

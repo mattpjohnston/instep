@@ -4,7 +4,7 @@ Read [README.md](README.md), [docs/PRODUCT.md](docs/PRODUCT.md), [docs/ARCHITECT
 
 ## Core invariants
 
-- **Never open or read credential stores.** Instep must never read, copy, hash, or log `auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, `.env*`, or secret values inside mixed state files such as `~/.claude.json`.
+- **Never open or read credential stores.** Instep must never read, copy, hash, or log `auth.json`, `.credentials.json`, `antigravity-oauth-token`, `mcp-auth.json`, `secrets.json`, `.env*`, or secret values inside mixed state files such as `~/.claude.json`.
 - **Keep observed evidence separate from inferred state.** Files on disk are `on-disk`, never `reported`. Missing probes or unauthenticated servers are `unverified` with an explicit `gap_reason`, never folded into `0`.
 - **Keep `instep-core` pure.** No filesystem I/O, processes, clocks, environment lookups, or network dependencies in `crates/instep-core`.
 - **Never weaken safety checks.** `#![forbid(unsafe_code)]`, strict clippy pedantic, and no `.unwrap()` / `.expect()` / `panic!()` on runtime paths.

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use instep_core::{
-    HarnessId, McpExposure, McpSpecTransport, OwnedKind, PLAN_SCHEMA_V1, PlanOp, ProjectionPlan,
+    HarnessId, JsoncMcpLayout, McpExposure, McpSpecTransport, OwnedKind, PLAN_SCHEMA_V1, PlanOp,
+    ProjectionPlan,
 };
 use instep_edit::{
     ApplyHooks, EditError, TxStatus, apply_plan, filter_noop_ops, find_unfinished_tx,
@@ -144,8 +145,14 @@ fn jsonc_cst_preserves_comments_and_trailing_commas_for_opencode_and_copilot() -
         args: vec!["docs-mcp".to_owned(), "--stdio".to_owned()],
         env_refs: vec!["DOCS_KEY".to_owned()],
     };
-    let oc_added = jsonc_set_mcp(Some(opencode_raw), "docs", &stdio_spec, true, true)?
-        .ok_or("expected opencode add")?;
+    let oc_added = jsonc_set_mcp(
+        Some(opencode_raw),
+        "docs",
+        &stdio_spec,
+        true,
+        JsoncMcpLayout::OpenCodeV2,
+    )?
+    .ok_or("expected opencode add")?;
     assert!(oc_added.contains("// User model preference"));
     assert!(oc_added.contains("/* Managed and hand-edited MCP section */"));
     assert!(oc_added.contains("// Hand-edited personal server"));
@@ -167,11 +174,20 @@ fn jsonc_cst_preserves_comments_and_trailing_commas_for_opencode_and_copilot() -
         oc_val.pointer("/mcp/servers/docs/environment/DOCS_KEY"),
         Some(&serde_json::json!("{env:DOCS_KEY}"))
     );
-    assert!(jsonc_set_mcp(Some(&oc_added), "docs", &stdio_spec, true, true)?.is_none());
+    assert!(
+        jsonc_set_mcp(
+            Some(&oc_added),
+            "docs",
+            &stdio_spec,
+            true,
+            JsoncMcpLayout::OpenCodeV2,
+        )?
+        .is_none()
+    );
 
     // Remove `docs` and verify `personal` + all comments survive.
-    let oc_removed =
-        jsonc_remove_mcp(Some(&oc_added), "docs", true)?.ok_or("expected opencode remove")?;
+    let oc_removed = jsonc_remove_mcp(Some(&oc_added), "docs", JsoncMcpLayout::OpenCodeV2)?
+        .ok_or("expected opencode remove")?;
     assert!(oc_removed.contains("// User model preference"));
     assert!(oc_removed.contains("// Hand-edited personal server"));
     assert!(!oc_removed.contains("\"docs\""));
@@ -181,9 +197,18 @@ fn jsonc_cst_preserves_comments_and_trailing_commas_for_opencode_and_copilot() -
             .pointer("/mcp/servers/personal")
             .is_some_and(serde_json::Value::is_object)
     );
-    assert!(jsonc_remove_mcp(Some(&oc_removed), "docs", true)?.is_none());
+    assert!(jsonc_remove_mcp(Some(&oc_removed), "docs", JsoncMcpLayout::OpenCodeV2)?.is_none());
+    Ok(())
+}
 
-    // Copilot JSONC (`mcpServers` without v2 wrapper) preserves comments and trailing commas.
+#[test]
+fn jsonc_cst_preserves_comments_and_trailing_commas_for_copilot() -> TestResult {
+    let parse_opts = jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        ..jsonc_parser::ParseOptions::default()
+    };
     let copilot_raw = r#"{
   // Keep user's Copilot settings
   "mcpServers": {
@@ -197,11 +222,26 @@ fn jsonc_cst_preserves_comments_and_trailing_commas_for_opencode_and_copilot() -
         url: "https://remote.example/mcp".to_owned(),
         header_env_refs: BTreeMap::from([("X-Api-Key".to_owned(), "COPILOT_MCP_KEY".to_owned())]),
     };
-    let cp_added = jsonc_set_mcp(Some(copilot_raw), "remote", &http_spec, true, false)?
-        .ok_or("expected copilot add")?;
+    let cp_added = jsonc_set_mcp(
+        Some(copilot_raw),
+        "remote",
+        &http_spec,
+        true,
+        JsoncMcpLayout::McpServers,
+    )?
+    .ok_or("expected copilot add")?;
     assert!(cp_added.contains("// Keep user's Copilot settings"));
     assert!(cp_added.contains("${COPILOT_MCP_KEY}"));
-    assert!(jsonc_set_mcp(Some(&cp_added), "remote", &http_spec, true, false)?.is_none());
+    assert!(
+        jsonc_set_mcp(
+            Some(&cp_added),
+            "remote",
+            &http_spec,
+            true,
+            JsoncMcpLayout::McpServers,
+        )?
+        .is_none()
+    );
     let cp_val: serde_json::Value = jsonc_parser::parse_to_serde_value(&cp_added, &parse_opts)?;
     assert_eq!(
         cp_val.pointer("/mcpServers/existing/url"),
@@ -943,6 +983,7 @@ fn four_harness_set_mcp_ops(
             spec: spec.clone(),
             enabled: true,
             v2_servers_wrapper: true,
+            amp_mcp_key: false,
         },
         PlanOp::TomlSetMcp {
             file: path_to_posix(codex_cfg),
@@ -1836,6 +1877,7 @@ fn resumed_mcp_removal_preserves_external_edits_across_toml_jsonc_and_json_slice
             spec: spec.clone(),
             enabled: true,
             v2_servers_wrapper: true,
+            amp_mcp_key: false,
         },
         PlanOp::JsonKeySliceSetMcp {
             file: path_to_posix(&claude_cfg),
@@ -1868,6 +1910,7 @@ fn resumed_mcp_removal_preserves_external_edits_across_toml_jsonc_and_json_slice
             harness: HarnessId::OpenCode,
             server_name: "docs".to_owned(),
             v2_servers_wrapper: true,
+            amp_mcp_key: false,
         },
         PlanOp::JsonKeySliceRemoveMcp {
             file: path_to_posix(&claude_cfg),
@@ -2023,4 +2066,280 @@ fn duplicate_json_mcp_keys_fail_closed_on_inspect_set_and_remove() {
         json_key_slice_remove_mcp(Some(dup_root), "docs"),
         Err(EditError::InvalidDocument { .. })
     ));
+}
+
+#[test]
+fn amp_jsonc_and_t3_code_settings_apply_noop_rollback_and_protect_amp_secrets() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let amp_cfg = home.join(".config/amp/settings.jsonc");
+    let t3_cfg = home.join(".t3/userdata/settings.json");
+
+    write_file(
+        &amp_cfg,
+        r#"{
+  // Keep user's Amp preferences
+  "amp.theme": "dark",
+  "amp.mcpServers": {
+    "personal": {
+      "url": "https://personal.example/mcp",
+    },
+  },
+}
+"#,
+    )?;
+    write_file(
+        &t3_cfg,
+        r#"{
+  "disabledSkills": ["keep-me-disabled"],
+  "mcpServers": {
+    "user_t3": {
+      "command": "/usr/local/bin/user-t3"
+    }
+  }
+}
+"#,
+    )?;
+
+    let spec = McpSpecTransport::Http {
+        url: "https://docs.example.com/mcp".to_owned(),
+        header_env_refs: BTreeMap::from([("Authorization".to_owned(), "DOCS_TOKEN".to_owned())]),
+    };
+    let plan = plan_from_ops(vec![
+        PlanOp::JsoncSetMcp {
+            file: path_to_posix(&amp_cfg),
+            harness: HarnessId::Amp,
+            server_name: "docs".to_owned(),
+            spec: spec.clone(),
+            enabled: true,
+            v2_servers_wrapper: false,
+            amp_mcp_key: true,
+        },
+        PlanOp::JsonKeySliceSetMcp {
+            file: path_to_posix(&t3_cfg),
+            harness: HarnessId::T3Code,
+            server_name: "docs".to_owned(),
+            spec,
+            exposure: None,
+            enabled: true,
+            use_server_url: false,
+            require_cas: false,
+        },
+    ]);
+
+    let applied = apply_plan(&plan, &state, &home, false, &ApplyHooks::default())?;
+    let txid = applied.txid.ok_or("missing txid")?;
+    assert_eq!(applied.applied_ops, 2);
+
+    let amp_after = fs::read_to_string(&amp_cfg)?;
+    assert!(amp_after.contains("// Keep user's Amp preferences"));
+    assert!(amp_after.contains("\"amp.mcpServers\""));
+    assert!(amp_after.contains("\"personal\""));
+    assert!(amp_after.contains("${DOCS_TOKEN}"));
+
+    let t3_after = fs::read_to_string(&t3_cfg)?;
+    assert!(t3_after.contains("keep-me-disabled"));
+    assert!(t3_after.contains("user_t3"));
+    assert!(t3_after.contains("https://docs.example.com/mcp"));
+
+    // Idempotent second check -> 0 ops.
+    assert!(filter_noop_ops(&plan, &home)?.is_empty());
+
+    // Rollback removes only Instep's `docs` entry while preserving comments & user keys.
+    rollback_tx(&state, &txid, &home)?;
+    let amp_restored = fs::read_to_string(&amp_cfg)?;
+    assert!(amp_restored.contains("// Keep user's Amp preferences"));
+    assert!(amp_restored.contains("\"personal\""));
+    assert!(!amp_restored.contains("\"docs\""));
+    let t3_restored = fs::read_to_string(&t3_cfg)?;
+    assert!(t3_restored.contains("keep-me-disabled"));
+    assert!(t3_restored.contains("user_t3"));
+    assert!(!t3_restored.contains("\"docs\""));
+
+    // Amp credential store `secrets.json` must be refused as protected.
+    let amp_secrets = home.join(".local/share/amp/secrets.json");
+    let bad_plan = plan_from_ops(vec![PlanOp::SeedOnceFile {
+        dst: path_to_posix(&amp_secrets),
+        src: path_to_posix(&amp_cfg),
+        harness: Some(HarnessId::Amp),
+        reason: "should fail".to_owned(),
+    }]);
+    assert!(matches!(
+        apply_plan(&bad_plan, &state, &home, false, &ApplyHooks::default()),
+        Err(EditError::ProtectedTarget { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn amp_managed_mcp_update_remove_and_rollback_restore_previous_state() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let amp_cfg = home.join(".config/amp/settings.jsonc");
+    write_file(
+        &amp_cfg,
+        "{\n  // Amp comment\n  \"amp.theme\": \"dark\"\n}\n",
+    )?;
+
+    let spec_v1 = McpSpecTransport::Http {
+        url: "https://v1.example/mcp".to_owned(),
+        header_env_refs: BTreeMap::from([("Authorization".to_owned(), "V1_TOKEN".to_owned())]),
+    };
+    let spec_v2 = McpSpecTransport::Http {
+        url: "https://v2.example/mcp".to_owned(),
+        header_env_refs: BTreeMap::from([("Authorization".to_owned(), "V2_TOKEN".to_owned())]),
+    };
+    let set_v1 = plan_from_ops(vec![PlanOp::JsoncSetMcp {
+        file: path_to_posix(&amp_cfg),
+        harness: HarnessId::Amp,
+        server_name: "docs".to_owned(),
+        spec: spec_v1,
+        enabled: true,
+        v2_servers_wrapper: false,
+        amp_mcp_key: true,
+    }]);
+    apply_plan(&set_v1, &state, &home, false, &ApplyHooks::default())?;
+
+    // Update existing managed Amp server -> rollback restores v1!
+    let set_v2 = plan_from_ops(vec![PlanOp::JsoncSetMcp {
+        file: path_to_posix(&amp_cfg),
+        harness: HarnessId::Amp,
+        server_name: "docs".to_owned(),
+        spec: spec_v2,
+        enabled: true,
+        v2_servers_wrapper: false,
+        amp_mcp_key: true,
+    }]);
+    let tx_v2 = apply_plan(&set_v2, &state, &home, false, &ApplyHooks::default())?
+        .txid
+        .ok_or("missing tx_v2")?;
+    assert!(fs::read_to_string(&amp_cfg)?.contains("https://v2.example/mcp"));
+    rollback_tx(&state, &tx_v2, &home)?;
+    let after_rb_v2 = fs::read_to_string(&amp_cfg)?;
+    assert!(after_rb_v2.contains("https://v1.example/mcp"));
+    assert!(after_rb_v2.contains("// Amp comment"));
+
+    // Remove managed Amp server -> rollback restores v1 again!
+    let remove_plan = plan_from_ops(vec![PlanOp::JsoncRemoveMcp {
+        file: path_to_posix(&amp_cfg),
+        harness: HarnessId::Amp,
+        server_name: "docs".to_owned(),
+        v2_servers_wrapper: false,
+        amp_mcp_key: true,
+    }]);
+    let tx_rm = apply_plan(&remove_plan, &state, &home, false, &ApplyHooks::default())?
+        .txid
+        .ok_or("missing tx_rm")?;
+    assert!(!fs::read_to_string(&amp_cfg)?.contains("https://v1.example/mcp"));
+    rollback_tx(&state, &tx_rm, &home)?;
+    assert!(fs::read_to_string(&amp_cfg)?.contains("https://v1.example/mcp"));
+    Ok(())
+}
+
+#[test]
+fn legacy_unit2_wal_journal_and_mcp_digest_remain_compatible() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let oc_cfg = home.join(".config/opencode/opencode.jsonc");
+    write_file(
+        &oc_cfg,
+        r#"{
+  "mcp": {
+    "servers": {
+      "docs": {
+        "type": "remote",
+        "url": "https://v1.example/mcp",
+        "enabled": true
+      }
+    }
+  }
+}
+"#,
+    )?;
+    let oc_file = path_to_posix(&oc_cfg);
+
+    // Exact serialized ManagedMcpState JSON and SHA-256 digest from Unit 2 (no `amp_mcp_key` key).
+    let legacy_state_json = r#"{"spec":{"kind":"http","url":"https://v1.example/mcp","header_env_refs":{}},"enabled":true,"explicit_enabled":true,"use_server_url":false,"v2_servers_wrapper":true}"#;
+    let legacy_digest = sha256_hex(legacy_state_json.as_bytes());
+    let legacy_ledger = format!(
+        r#"{{
+  "schema": "instep.ledger/v1",
+  "managed_paths": {{}},
+  "managed_keys": {{ "{oc_file}": ["mcp:docs"] }},
+  "managed_key_digests": {{ "{oc_file}": {{ "mcp:docs": "{legacy_digest}" }} }}
+}}"#
+    );
+    write_file(&state.join("ledger.json"), &legacy_ledger)?;
+
+    // Historical Unit 2 WAL journal using `v2_servers_wrapper` with no `amp_mcp_key` field.
+    let legacy_tx = format!(
+        r#"{{
+  "schema": "instep.tx/v1",
+  "txid": "tx-000001",
+  "sequence": 1,
+  "created_at": "2026-12-30T20:00:00Z",
+  "status": "committed",
+  "completed_ops": 1,
+  "entries": [
+    {{
+      "op": {{
+        "op": "jsonc-set-mcp",
+        "file": "{oc_file}",
+        "harness": "opencode",
+        "server_name": "docs",
+        "spec": {{ "kind": "http", "url": "https://v1.example/mcp", "header_env_refs": {{}} }},
+        "enabled": true,
+        "v2_servers_wrapper": true
+      }},
+      "state": "completed",
+      "pre_image": {{
+        "kind": "mcp-key-absent",
+        "format": "jsonc",
+        "server_name": "docs",
+        "v2_servers_wrapper": true,
+        "require_cas": false,
+        "file_existed": false
+      }},
+      "ledger_delta": {{
+        "kind": "add-key",
+        "file": "{oc_file}",
+        "key": "mcp:docs",
+        "was_present": false
+      }},
+      "post_state": {{
+        "kind": "managed-mcp",
+        "format": "jsonc",
+        "server_name": "docs",
+        "state": {legacy_state_json}
+      }}
+    }}
+  ]
+}}"#
+    );
+    write_file(&state.join("tx/tx-000001.json"), &legacy_tx)?;
+
+    assert!(find_unfinished_tx(&state)?.is_none());
+    let loaded = load_tx_journal(&state, "tx-000001")?;
+    assert_eq!(loaded.status, TxStatus::Committed);
+
+    // Updating the legacy-managed OpenCode entry must succeed (matching Unit 2 digest!).
+    let update = plan_from_ops(vec![PlanOp::JsoncSetMcp {
+        file: oc_file,
+        harness: HarnessId::OpenCode,
+        server_name: "docs".to_owned(),
+        spec: McpSpecTransport::Http {
+            url: "https://v2.example/mcp".to_owned(),
+            header_env_refs: BTreeMap::new(),
+        },
+        enabled: true,
+        v2_servers_wrapper: true,
+        amp_mcp_key: false,
+    }]);
+    let rep = apply_plan(&update, &state, &home, false, &ApplyHooks::default())?;
+    assert_eq!(rep.applied_ops, 1);
+    assert!(fs::read_to_string(&oc_cfg)?.contains("https://v2.example/mcp"));
+    Ok(())
 }

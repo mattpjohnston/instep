@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     HarnessId, HarnessSnapshot, HostSnapshot, McpExposure, McpSpecTransport, ProjectionMode,
-    ResolvedProfile,
+    ResolvedMcpServer, ResolvedProfile,
 };
 
 /// Schema identifier for projection plans.
@@ -97,6 +97,8 @@ pub struct PlanPaths {
     pub copilot_home: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_config: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amp_config: Option<String>,
 }
 
 impl PlanPaths {
@@ -110,6 +112,7 @@ impl PlanPaths {
             pi_agent_dir: None,
             copilot_home: None,
             opencode_config: None,
+            amp_config: None,
         }
     }
 
@@ -148,6 +151,15 @@ impl PlanPaths {
         )
     }
 
+    /// Resolved Amp CLI config path (existing `settings.jsonc` or default `settings.json`).
+    #[must_use]
+    pub fn amp_config_path(&self) -> String {
+        self.amp_config.as_deref().map_or_else(
+            || join_plan_path(&self.home, ".config/amp/settings.json"),
+            normalize_plan_path,
+        )
+    }
+
     /// Target MCP configuration file path for a harness.
     #[must_use]
     pub fn mcp_config_path(&self, harness: HarnessId) -> String {
@@ -160,6 +172,8 @@ impl PlanPaths {
             HarnessId::Antigravity => join_plan_path(&self.home, ".gemini/config/mcp_config.json"),
             HarnessId::Pi => join_plan_path(&self.pi_root(), "mcp.json"),
             HarnessId::Cursor => join_plan_path(&self.home, ".cursor/mcp.json"),
+            HarnessId::Amp => self.amp_config_path(),
+            HarnessId::T3Code => join_plan_path(&self.home, ".t3/userdata/settings.json"),
         }
     }
 
@@ -187,7 +201,49 @@ impl PlanPaths {
         if norm == opencode_json || norm == opencode_jsonc {
             return Some(HarnessId::OpenCode);
         }
+        let amp_json = join_plan_path(&self.home, ".config/amp/settings.json");
+        let amp_jsonc = join_plan_path(&self.home, ".config/amp/settings.jsonc");
+        if norm == amp_json || norm == amp_jsonc {
+            return Some(HarnessId::Amp);
+        }
         None
+    }
+}
+
+/// Structural JSONC container path for harness MCP server maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum JsoncMcpLayout {
+    /// Standard top-level `mcpServers.<name>` (Copilot).
+    #[default]
+    McpServers,
+    /// `OpenCode` v2 `mcp.servers.<name>` with `type: "local" | "remote"` and `{env:VAR}`.
+    OpenCodeV2,
+    /// Amp CLI top-level `"amp.mcpServers".<name>` with standard MCP shape.
+    AmpMcpServers,
+}
+
+impl JsoncMcpLayout {
+    /// Decode backward-compatible `(v2_servers_wrapper, amp_mcp_key)` flags into a typed layout,
+    /// returning `None` if both flags are set simultaneously.
+    #[must_use]
+    pub const fn from_flags(v2_servers_wrapper: bool, amp_mcp_key: bool) -> Option<Self> {
+        match (v2_servers_wrapper, amp_mcp_key) {
+            (false, false) => Some(Self::McpServers),
+            (true, false) => Some(Self::OpenCodeV2),
+            (false, true) => Some(Self::AmpMcpServers),
+            (true, true) => None,
+        }
+    }
+
+    /// Encode this layout into backward-compatible `(v2_servers_wrapper, amp_mcp_key)` flags.
+    #[must_use]
+    pub const fn to_flags(self) -> (bool, bool) {
+        match self {
+            Self::McpServers => (false, false),
+            Self::OpenCodeV2 => (true, false),
+            Self::AmpMcpServers => (false, true),
+        }
     }
 }
 
@@ -236,13 +292,19 @@ pub enum PlanOp {
         server_name: String,
         spec: McpSpecTransport,
         enabled: bool,
+        #[serde(default)]
         v2_servers_wrapper: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        amp_mcp_key: bool,
     },
     JsoncRemoveMcp {
         file: String,
         harness: HarnessId,
         server_name: String,
+        #[serde(default)]
         v2_servers_wrapper: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        amp_mcp_key: bool,
     },
     JsonKeySliceSetMcp {
         file: String,
@@ -498,6 +560,75 @@ fn find_harness(snapshot: &HostSnapshot, id: HarnessId) -> Option<&HarnessSnapsh
     snapshot.harnesses.iter().find(|h| h.harness == id)
 }
 
+fn build_set_mcp_op(harness: HarnessId, file: String, server: &ResolvedMcpServer) -> PlanOp {
+    match harness {
+        HarnessId::Claude => PlanOp::JsonKeySliceSetMcp {
+            file,
+            harness,
+            server_name: server.name.clone(),
+            spec: server.transport.clone(),
+            exposure: server.exposure,
+            enabled: server.enabled,
+            use_server_url: false,
+            require_cas: true,
+        },
+        HarnessId::Codex | HarnessId::Grok => PlanOp::TomlSetMcp {
+            file,
+            harness,
+            server_name: server.name.clone(),
+            spec: server.transport.clone(),
+            enabled: server.enabled,
+        },
+        HarnessId::OpenCode => PlanOp::JsoncSetMcp {
+            file,
+            harness,
+            server_name: server.name.clone(),
+            spec: server.transport.clone(),
+            enabled: server.enabled,
+            v2_servers_wrapper: true,
+            amp_mcp_key: false,
+        },
+        HarnessId::Copilot => PlanOp::JsoncSetMcp {
+            file,
+            harness,
+            server_name: server.name.clone(),
+            spec: server.transport.clone(),
+            enabled: server.enabled,
+            v2_servers_wrapper: false,
+            amp_mcp_key: false,
+        },
+        HarnessId::Amp => PlanOp::JsoncSetMcp {
+            file,
+            harness,
+            server_name: server.name.clone(),
+            spec: server.transport.clone(),
+            enabled: server.enabled,
+            v2_servers_wrapper: false,
+            amp_mcp_key: true,
+        },
+        HarnessId::Antigravity => PlanOp::JsonKeySliceSetMcp {
+            file,
+            harness,
+            server_name: server.name.clone(),
+            spec: server.transport.clone(),
+            exposure: server.exposure,
+            enabled: server.enabled,
+            use_server_url: true,
+            require_cas: false,
+        },
+        HarnessId::Pi | HarnessId::Cursor | HarnessId::T3Code => PlanOp::JsonKeySliceSetMcp {
+            file,
+            harness,
+            server_name: server.name.clone(),
+            spec: server.transport.clone(),
+            exposure: server.exposure,
+            enabled: server.enabled,
+            use_server_url: false,
+            require_cas: false,
+        },
+    }
+}
+
 struct PlanBuilder<'a> {
     paths: &'a PlanPaths,
     hands_off: Vec<String>,
@@ -732,13 +863,15 @@ impl<'a> PlanBuilder<'a> {
             .collect();
 
         for server in profile.mcp.values() {
-            let targets: BTreeSet<HarnessId> = if server.harnesses.is_empty() {
+            let auto_targets = server.harnesses.is_empty();
+            let candidate_targets: BTreeSet<HarnessId> = if auto_targets {
                 detected_harnesses.iter().copied().collect()
             } else {
                 server.harnesses.iter().copied().collect()
             };
 
-            for harness in targets {
+            let mut active_targets = Vec::with_capacity(candidate_targets.len());
+            for harness in candidate_targets {
                 let file = self.paths.mcp_config_path(harness);
                 if let Some(ho) = match_hands_off(&file, &self.hands_off) {
                     self.skips.push(PlanSkip {
@@ -750,6 +883,32 @@ impl<'a> PlanBuilder<'a> {
                     });
                     continue;
                 }
+                active_targets.push((harness, file));
+            }
+
+            // Avoid duplicating MCP ownership across T3 Code and its underlying providers when
+            // harnesses are auto-selected, only after excluding hands_off targets so a server is
+            // never dropped when all underlying providers are hands_off.
+            let has_other_active_provider =
+                active_targets.iter().any(|(h, _)| *h != HarnessId::T3Code);
+            if auto_targets && has_other_active_provider {
+                active_targets.retain(|(h, file)| {
+                    if *h == HarnessId::T3Code {
+                        self.skips.push(PlanSkip {
+                            dst: format!("{file}#{}", mcp_ledger_key(&server.name)),
+                            reason: format!(
+                                "skipped duplicate MCP '{}' for T3 Code because an underlying provider already owns it; list 't3-code' in harnesses to project explicitly",
+                                server.name
+                            ),
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+
+            for (harness, file) in active_targets {
                 let ledger_key = mcp_ledger_key(&server.name);
                 self.desired_keys
                     .entry(file.clone())
@@ -762,62 +921,7 @@ impl<'a> PlanBuilder<'a> {
                         .insert(format!("{file}#{ledger_key}"), normalize_plan_path(root));
                 }
 
-                let op = match harness {
-                    HarnessId::Claude => PlanOp::JsonKeySliceSetMcp {
-                        file,
-                        harness,
-                        server_name: server.name.clone(),
-                        spec: server.transport.clone(),
-                        exposure: server.exposure,
-                        enabled: server.enabled,
-                        use_server_url: false,
-                        require_cas: true,
-                    },
-                    HarnessId::Codex | HarnessId::Grok => PlanOp::TomlSetMcp {
-                        file,
-                        harness,
-                        server_name: server.name.clone(),
-                        spec: server.transport.clone(),
-                        enabled: server.enabled,
-                    },
-                    HarnessId::OpenCode => PlanOp::JsoncSetMcp {
-                        file,
-                        harness,
-                        server_name: server.name.clone(),
-                        spec: server.transport.clone(),
-                        enabled: server.enabled,
-                        v2_servers_wrapper: true,
-                    },
-                    HarnessId::Copilot => PlanOp::JsoncSetMcp {
-                        file,
-                        harness,
-                        server_name: server.name.clone(),
-                        spec: server.transport.clone(),
-                        enabled: server.enabled,
-                        v2_servers_wrapper: false,
-                    },
-                    HarnessId::Antigravity => PlanOp::JsonKeySliceSetMcp {
-                        file,
-                        harness,
-                        server_name: server.name.clone(),
-                        spec: server.transport.clone(),
-                        exposure: server.exposure,
-                        enabled: server.enabled,
-                        use_server_url: true,
-                        require_cas: false,
-                    },
-                    HarnessId::Pi | HarnessId::Cursor => PlanOp::JsonKeySliceSetMcp {
-                        file,
-                        harness,
-                        server_name: server.name.clone(),
-                        spec: server.transport.clone(),
-                        exposure: server.exposure,
-                        enabled: server.enabled,
-                        use_server_url: false,
-                        require_cas: false,
-                    },
-                };
-                self.ops.push(op);
+                self.ops.push(build_set_mcp_op(harness, file, server));
             }
         }
     }
@@ -957,21 +1061,31 @@ impl<'a> PlanBuilder<'a> {
                         harness,
                         server_name: server_name.to_owned(),
                         v2_servers_wrapper: true,
+                        amp_mcp_key: false,
                     },
                     HarnessId::Copilot => PlanOp::JsoncRemoveMcp {
                         file: file.clone(),
                         harness,
                         server_name: server_name.to_owned(),
                         v2_servers_wrapper: false,
+                        amp_mcp_key: false,
                     },
-                    HarnessId::Antigravity | HarnessId::Pi | HarnessId::Cursor => {
-                        PlanOp::JsonKeySliceRemoveMcp {
-                            file: file.clone(),
-                            harness,
-                            server_name: server_name.to_owned(),
-                            require_cas: false,
-                        }
-                    }
+                    HarnessId::Amp => PlanOp::JsoncRemoveMcp {
+                        file: file.clone(),
+                        harness,
+                        server_name: server_name.to_owned(),
+                        v2_servers_wrapper: false,
+                        amp_mcp_key: true,
+                    },
+                    HarnessId::Antigravity
+                    | HarnessId::Pi
+                    | HarnessId::Cursor
+                    | HarnessId::T3Code => PlanOp::JsonKeySliceRemoveMcp {
+                        file: file.clone(),
+                        harness,
+                        server_name: server_name.to_owned(),
+                        require_cas: false,
+                    },
                 };
                 self.ops.push(op);
             }

@@ -34,7 +34,9 @@
         "opencode",
         "copilot",
         "grok",
-        "cursor"
+        "cursor",
+        "amp",
+        "t3-code"
       ],
       "type": "string"
     },

@@ -2055,7 +2055,9 @@ const fn default_instruction_target(harness: HarnessId, layer: LayerKind) -> &'s
             | HarnessId::Antigravity
             | HarnessId::Pi
             | HarnessId::OpenCode
-            | HarnessId::Grok => "${REPO_ROOT}/AGENTS.md",
+            | HarnessId::Grok
+            | HarnessId::Amp
+            | HarnessId::T3Code => "${REPO_ROOT}/AGENTS.md",
             HarnessId::Copilot => "${REPO_ROOT}/.github/copilot-instructions.md",
             HarnessId::Cursor => "${REPO_ROOT}/.cursor/rules/AGENTS.md",
         }
@@ -2069,6 +2071,8 @@ const fn default_instruction_target(harness: HarnessId, layer: LayerKind) -> &'s
             HarnessId::Copilot => "${HOME}/.copilot/copilot-instructions.md",
             HarnessId::Grok => "${HOME}/.grok/AGENTS.md",
             HarnessId::Cursor => "${HOME}/.cursor/rules/AGENTS.md",
+            HarnessId::Amp => "${HOME}/.config/amp/AGENTS.md",
+            HarnessId::T3Code => "${HOME}/.t3/AGENTS.md",
         }
     }
 }

@@ -13,20 +13,22 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use instep_core::{
     CompareReport, EvidenceGrade, ExplainReport, HarnessId, HostFacts, InterpolationVars,
-    LayerExplainReport, LayerKind, ManifestInput, PlanOp, ProjectionPlan, RECEIPT_SCHEMA_V1,
-    ReceiptV1, RedactionMode, ScanReport, build_plan, collect_referenced_bins, compare_receipts,
-    diagnose, explain, explain_layered_resource, parse_manifest_toml, receipt_v1_json_schema,
-    resolve_layers, to_receipt,
+    JsoncMcpLayout, LayerExplainReport, LayerKind, ManifestInput, PlanOp, ProjectionPlan,
+    RECEIPT_SCHEMA_V1, ReceiptV1, RedactionMode, ScanReport, build_plan, collect_referenced_bins,
+    compare_receipts, diagnose, explain, explain_layered_resource, parse_manifest_toml,
+    receipt_v1_json_schema, resolve_layers, to_receipt,
 };
 use instep_discover::{
-    DiscoverError, DiscoverOptions, ManifestReadError, detect_installed_harnesses,
-    detect_linux_distro, discover_host, normalize_home_path, read_manifest_file,
+    DiscoverError, DiscoverOptions, ImportError, ImportSummary, ManifestReadError,
+    detect_installed_harnesses, detect_linux_distro, discover_host,
+    import_host_setup_with_config_dir, normalize_home_path, read_manifest_file,
     resolve_binary_in_path, verify_repo_local_gitignored,
 };
 use instep_edit::{
     ApplyHooks, ApplyReport, EditError, RollbackReport, apply_plan,
-    ensure_not_mixed_state_non_slice, ensure_not_protected_target, filter_noop_ops,
-    find_unfinished_tx, load_ledger, plan_paths_from_discover_options, resume_tx, rollback_tx,
+    ensure_not_mixed_state_non_slice, ensure_not_protected_target, ensure_not_reserved_skill_dir,
+    filter_noop_ops, find_unfinished_tx, load_ledger, plan_paths_from_discover_options, resume_tx,
+    rollback_tx,
 };
 use instep_store::{
     GitRefTransition, InstepLock, LOCK_SCHEMA_V1, LockedSkill, SecurityDiffReport,
@@ -62,11 +64,13 @@ struct Cli {
 enum Command {
     /// Read-only x-ray of installed harnesses, missing skills, leaks, and Turn-0 weight.
     Scan,
+    /// Import existing host setup read-only into starter `profile.toml` and `local.toml` files.
+    Init(InitArgs),
     /// Explain how one skill or instruction resolves across detected harnesses.
     Why {
         /// Skill name or instruction path fragment to inspect.
         resource: String,
-        /// Restrict output to a single harness (claude, codex, antigravity, pi, opencode, copilot, grok, cursor).
+        /// Restrict output to a single harness (claude, codex, antigravity, pi, opencode, copilot, grok, cursor, amp, t3-code).
         #[arg(long)]
         harness: Option<HarnessId>,
     },
@@ -106,6 +110,19 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    /// Import existing `.skill-lock.json`, symlinks, and harness configs read-only.
+    #[arg(long)]
+    import: bool,
+    /// Directory where Instep writes `profile.toml` and `local.toml` (default: `${XDG_CONFIG_HOME}/instep`).
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// Overwrite existing `profile.toml` or `local.toml` in `--out-dir`.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -279,6 +296,10 @@ fn exit_code_for_error(err: &anyhow::Error) -> u8 {
 fn is_missing_input_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<DiscoverError>().is_some()
+            || matches!(
+                cause.downcast_ref::<ImportError>(),
+                Some(ImportError::Discover(_))
+            )
             || cause.downcast_ref::<MissingInputError>().is_some()
             || matches!(
                 cause.downcast_ref::<ManifestReadError>(),
@@ -340,6 +361,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+        Command::Init(args) => run_init(cli, args, &mut stdout),
         Command::Why { resource, harness } => {
             let snapshot = discover_host(&build_options(cli)?)?;
             let report = explain(&snapshot, resource, *harness);
@@ -394,10 +416,143 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     }
 }
 
+fn resolve_config_dir(cli: &Cli, explicit: Option<&PathBuf>, home_dir: &Path) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return absolutize_path(dir);
+    }
+    if cli.home.is_some() {
+        return Ok(home_dir.join(".config").join("instep"));
+    }
+    if let Some(xdg) = env_non_empty("XDG_CONFIG_HOME") {
+        let xdg_path = PathBuf::from(&xdg);
+        if !xdg_path.is_absolute() {
+            return Err(EditError::RelativePathNotAllowed { path: xdg }.into());
+        }
+        return Ok(xdg_path.join("instep"));
+    }
+    Ok(home_dir.join(".config").join("instep"))
+}
+
+fn ensure_safe_init_target(path: &Path, home: &Path, force: bool) -> Result<()> {
+    ensure_not_protected_target(path, home)?;
+    ensure_not_mixed_state_non_slice(path, home)?;
+    ensure_not_reserved_skill_dir(path, home)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.is_dir() {
+            bail!(
+                "refused to overwrite directory {}",
+                normalize_home_path(path, home)
+            );
+        }
+        if !force {
+            bail!(
+                "refused to overwrite existing {}; pass --force to replace",
+                normalize_home_path(path, home)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_init(cli: &Cli, args: &InitArgs, stdout: &mut impl Write) -> Result<ExitCode> {
+    if !args.import {
+        bail!("pass --import to import an existing host setup into starter manifests");
+    }
+    let options = build_options(cli)?;
+    let out_dir = resolve_config_dir(cli, args.out_dir.as_ref(), &options.home_dir)?;
+    ensure_not_protected_target(&out_dir, &options.home_dir)?;
+    ensure_not_mixed_state_non_slice(&out_dir, &options.home_dir)?;
+    ensure_not_reserved_skill_dir(&out_dir, &options.home_dir)?;
+
+    let profile_path = out_dir.join("profile.toml");
+    let local_path = out_dir.join("local.toml");
+    ensure_safe_init_target(&profile_path, &options.home_dir, args.force)?;
+    ensure_safe_init_target(&local_path, &options.home_dir, args.force)?;
+
+    let profile_existed = fs::symlink_metadata(&profile_path).is_ok();
+    let bundle = import_host_setup_with_config_dir(&options, Some(&out_dir))?;
+    write_file_atomically(&profile_path, &bundle.profile_toml)?;
+    if let Err(err) = write_file_atomically(&local_path, &bundle.local_toml) {
+        if !profile_existed {
+            let _ = fs::remove_file(&profile_path);
+        }
+        return Err(err);
+    }
+
+    let norm_out = normalize_home_path(&out_dir, &options.home_dir);
+    let norm_profile = normalize_home_path(&profile_path, &options.home_dir);
+    let norm_local = normalize_home_path(&local_path, &options.home_dir);
+
+    if cli.json {
+        let payload = serde_json::json!({
+            "out_dir": norm_out,
+            "profile_path": norm_profile,
+            "local_path": norm_local,
+            "summary": bundle.summary,
+        });
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
+    } else {
+        render_init_summary(&norm_profile, &norm_local, &bundle.summary, stdout)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn render_init_summary(
+    profile_path: &str,
+    local_path: &str,
+    summary: &ImportSummary,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "instep init --import · detected: {} harness(es)",
+        summary.detected_harnesses.len()
+    )?;
+    writeln!(out, "  wrote {profile_path} (L0 tracked starter)")?;
+    writeln!(out, "  wrote {local_path} (L3 local-private)")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "IMPORTED: {} instruction rule(s) · {} upstream source(s) ({} skill(s), {} rename(s)) · {} git-symlink source(s) ({} skill(s)) · {} local L3 skill(s) · {} hands_off path(s)",
+        summary.imported_instruction_rules,
+        summary.imported_upstream_sources,
+        summary.imported_upstream_skills,
+        summary.imported_renames,
+        summary.imported_git_symlink_sources,
+        summary.imported_git_symlink_skills,
+        summary.imported_local_skills,
+        summary.hands_off_paths.len()
+    )?;
+    if summary.conflicts.is_empty() {
+        writeln!(out, "CONFLICTS: none")?;
+    } else {
+        writeln!(out)?;
+        writeln!(out, "CONFLICTS QUEUED ({})", summary.conflicts.len())?;
+        for c in &summary.conflicts {
+            let h = c.harness.map_or("shared", HarnessId::as_str);
+            writeln!(
+                out,
+                "  {:<11} {:<11} {} — {} (next: {})",
+                c.kind.tag(),
+                h,
+                sanitize_terminal_text(&c.path),
+                sanitize_terminal_text(&c.detail),
+                sanitize_terminal_text(&c.next_action)
+            )?;
+        }
+    }
+    writeln!(out)?;
+    writeln!(
+        out,
+        "No harness files changed. Review conflicts, then run `instep plan`."
+    )?;
+    Ok(())
+}
+
 fn run_explain(cli: &Cli, args: &ExplainArgs, stdout: &mut impl Write) -> Result<ExitCode> {
     let options = build_options(cli)?;
     let harnesses_installed = detect_installed_harnesses(&options)?;
-    let inputs = load_manifest_inputs(&options, &args.manifest)?;
+    let inputs = load_manifest_inputs(cli, &options, &args.manifest)?;
     let facts = build_host_facts(&options, &args.manifest, harnesses_installed);
     let vars = build_interpolation_vars(cli, &options, &args.manifest, &inputs)?;
     let resolved = resolve_layers(&inputs, &facts, &vars)?;
@@ -446,7 +601,7 @@ fn build_filtered_plan(
         .filter(|h| h.detected)
         .map(|h| h.harness)
         .collect();
-    let inputs = load_manifest_inputs(options, manifest)?;
+    let inputs = load_manifest_inputs(cli, options, manifest)?;
     let facts = build_host_facts(options, manifest, harnesses_installed);
     let vars = build_interpolation_vars(cli, options, manifest, &inputs)?;
     let resolved = resolve_layers(&inputs, &facts, &vars)?;
@@ -873,21 +1028,23 @@ fn load_manifest_slot(
 }
 
 fn load_manifest_inputs(
+    cli: &Cli,
     options: &DiscoverOptions,
     args: &ManifestArgs,
 ) -> Result<Vec<ManifestInput>> {
     let home = &options.home_dir;
     let cwd = &options.cwd;
+    let config_dir = resolve_config_dir(cli, None, home)?;
     let slots = [
         (
             LayerKind::Base,
             args.profile.as_ref(),
-            home.join(".config").join("instep").join("profile.toml"),
+            config_dir.join("profile.toml"),
         ),
         (
             LayerKind::LocalPrivate,
             args.local.as_ref(),
-            home.join(".config").join("instep").join("local.toml"),
+            config_dir.join("local.toml"),
         ),
         (
             LayerKind::Repo,
@@ -1168,20 +1325,37 @@ fn format_plan_op(op: &PlanOp, home: &Path) -> (&'static str, String) {
             file,
             harness,
             server_name,
+            v2_servers_wrapper,
+            amp_mcp_key,
             ..
-        } => (
-            "JSONC-SET",
-            format!("{} mcp.{server_name} ({harness})", norm(file)),
-        ),
+        } => {
+            let prefix = match JsoncMcpLayout::from_flags(*v2_servers_wrapper, *amp_mcp_key) {
+                Some(JsoncMcpLayout::OpenCodeV2) => "mcp.servers",
+                Some(JsoncMcpLayout::AmpMcpServers) => "amp.mcpServers",
+                Some(JsoncMcpLayout::McpServers) | None => "mcpServers",
+            };
+            (
+                "JSONC-SET",
+                format!("{} {prefix}.{server_name} ({harness})", norm(file)),
+            )
+        }
         PlanOp::JsoncRemoveMcp {
             file,
             harness,
             server_name,
-            ..
-        } => (
-            "JSONC-DEL",
-            format!("{} mcp.{server_name} ({harness})", norm(file)),
-        ),
+            v2_servers_wrapper,
+            amp_mcp_key,
+        } => {
+            let prefix = match JsoncMcpLayout::from_flags(*v2_servers_wrapper, *amp_mcp_key) {
+                Some(JsoncMcpLayout::OpenCodeV2) => "mcp.servers",
+                Some(JsoncMcpLayout::AmpMcpServers) => "amp.mcpServers",
+                Some(JsoncMcpLayout::McpServers) | None => "mcpServers",
+            };
+            (
+                "JSONC-DEL",
+                format!("{} {prefix}.{server_name} ({harness})", norm(file)),
+            )
+        }
         PlanOp::JsonKeySliceSetMcp {
             file,
             harness,

@@ -129,6 +129,7 @@ fn is_protected_name(name: &str) -> bool {
             | ".credentials.json"
             | "antigravity-oauth-token"
             | "mcp-auth.json"
+            | "secrets.json"
             | ".claude.json"
             | ".ssh"
             | ".aws"
