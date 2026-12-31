@@ -363,6 +363,24 @@ fn inspect_local_skill_flags(
     Ok((manual_only, has_codex_manual_policy))
 }
 
+/// Resolve a single `SkillOrigin::Local` manifest declaration strictly read-only into
+/// [`MaterializedSkill`] items.
+///
+/// # Errors
+///
+/// Returns [`SkillResolveError`] if the local source path is missing, resolves to a protected
+/// credential target, escapes repository confinement, or has invalid `include`/`rename` entries.
+pub fn resolve_local_skill_spec(
+    spec: &ResolvedSkillSource,
+    home: &Path,
+    repo_root: Option<&Path>,
+) -> Result<Vec<MaterializedSkill>, SkillResolveError> {
+    let SkillOrigin::Local { path } = &spec.source else {
+        return Ok(Vec::new());
+    };
+    resolve_one_local_spec(spec, path, home, repo_root)
+}
+
 fn resolve_one_local_spec(
     spec: &ResolvedSkillSource,
     raw_path: &str,

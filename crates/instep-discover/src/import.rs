@@ -15,6 +15,10 @@ use instep_core::{
     HarnessId, HostFacts, HostSnapshot, InterpolationVars, LayerKind, MANIFEST_SCHEMA_V1,
     ManifestInput, McpTransport, normalize_plan_path, parse_manifest_toml, resolve_layers,
 };
+use instep_store::{
+    InstepLock, LOCK_SCHEMA_V1, LockedSkill, hash_skill_tree, serialize_lock, validate_commit_sha,
+    validate_relative_subpath, validate_source_url,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use toml_edit::{Key, Value as TomlValue};
@@ -92,11 +96,13 @@ pub struct ImportSummary {
     pub conflicts: Vec<ImportConflict>,
 }
 
-/// Validated starter manifests and conflict report produced by [`import_host_setup`].
+/// Validated starter manifests, optional starter `instep.lock/v1` JSON, and conflict report
+/// produced by [`import_host_setup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportBundle {
     pub profile_toml: String,
     pub local_toml: String,
+    pub lock_json: Option<String>,
     pub summary: ImportSummary,
 }
 
@@ -241,9 +247,20 @@ pub fn import_host_setup_with_config_dir(
         .map(|s| s.include.len().max(1))
         .sum();
 
+    let lock_json = if skill_sets.locked_skills.is_empty() {
+        None
+    } else {
+        let lock = InstepLock {
+            schema: LOCK_SCHEMA_V1.to_owned(),
+            skills: skill_sets.locked_skills,
+        };
+        Some(serialize_lock(&lock).map_err(|err| ImportError::Validation(err.to_string()))?)
+    };
+
     Ok(ImportBundle {
         profile_toml,
         local_toml,
+        lock_json,
         summary: ImportSummary {
             detected_harnesses,
             imported_instruction_rules: profile_instructions.len() + local_instructions.len(),
@@ -651,6 +668,7 @@ fn import_instruction_symlink(
 
 struct ImportedSkillSets {
     upstream: Vec<ImportedGitSkillSource>,
+    locked_skills: BTreeMap<String, LockedSkill>,
     git_symlinks: Vec<ImportedLocalSkillSource>,
     local_private: Vec<ImportedLocalSkillSource>,
 }
@@ -836,6 +854,7 @@ struct ValidatedLockSkill {
     commit: String,
     source_hint: Option<String>,
     upstream: String,
+    skill_path: String,
 }
 
 fn validate_upstream_lock_entry(
@@ -911,11 +930,28 @@ fn validate_upstream_lock_entry(
         });
         return None;
     }
+    let skill_path = entry.skill_path.as_deref().map_or_else(
+        || upstream.clone(),
+        |raw| {
+            let norm = raw.replace('\\', "/");
+            let trimmed = norm
+                .strip_suffix("/SKILL.md")
+                .or_else(|| norm.strip_suffix("SKILL.md"))
+                .unwrap_or(&norm)
+                .trim_matches('/');
+            if trimmed.is_empty() {
+                ".".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        },
+    );
     Some(ValidatedLockSkill {
         url: url.to_owned(),
         commit: commit.to_owned(),
         source_hint: entry.source.clone(),
         upstream,
+        skill_path,
     })
 }
 
@@ -934,13 +970,20 @@ fn allocate_unique_id(base: &str, used_ids: &mut BTreeSet<String>) -> String {
 }
 
 fn collect_upstream_lock_skills(
+    home: &Path,
     raw_lock: RawSkillLock,
     installed_names: &BTreeSet<String>,
     used_ids: &mut BTreeSet<String>,
     conflicts: &mut Vec<ImportConflict>,
-) -> (Vec<ImportedGitSkillSource>, BTreeSet<String>) {
+) -> (
+    Vec<ImportedGitSkillSource>,
+    BTreeMap<String, LockedSkill>,
+    BTreeSet<String>,
+) {
     let mut groups: BTreeMap<(String, String), UpstreamGroupAcc> = BTreeMap::new();
+    let mut locked_skills: BTreeMap<String, LockedSkill> = BTreeMap::new();
     let mut claimed = BTreeSet::new();
+    let shared_root = home.join(".agents").join("skills");
 
     for (installed_name, entry) in raw_lock.skills {
         let Some(valid) =
@@ -948,8 +991,48 @@ fn collect_upstream_lock_skills(
         else {
             continue;
         };
+        let skill_dir = shared_root.join(&installed_name);
+        let validated_path = match validate_source_url(&valid.url)
+            .and_then(|()| validate_commit_sha(&valid.commit))
+            .and_then(|()| validate_relative_subpath(&valid.skill_path))
+        {
+            Ok(p) => p,
+            Err(err) => {
+                conflicts.push(ImportConflict {
+                    kind: ImportConflictKind::InvalidSkillLock,
+                    path: format!("${{HOME}}/.agents/.skill-lock.json#{installed_name}"),
+                    harness: None,
+                    detail: format!(
+                        "upstream skill '{installed_name}' failed lock metadata validation: {err}; omitted from profile.toml"
+                    ),
+                    next_action:
+                        "fix the lock metadata in ~/.agents/.skill-lock.json or re-add the skill with `instep lock`"
+                            .to_owned(),
+                });
+                claimed.insert(installed_name);
+                continue;
+            }
+        };
+        let snapshot = match hash_skill_tree(&skill_dir) {
+            Ok(snap) => snap,
+            Err(err) => {
+                conflicts.push(ImportConflict {
+                    kind: ImportConflictKind::UnsafeSkillPath,
+                    path: format!("${{HOME}}/.agents/skills/{installed_name}"),
+                    harness: None,
+                    detail: format!(
+                        "could not hash upstream skill '{installed_name}' for instep.lock: {err}; omitted from profile.toml and local.toml"
+                    ),
+                    next_action:
+                        "remove symlinks, protected files, or unsafe filenames from this skill directory and re-run `instep init --import`"
+                            .to_owned(),
+                });
+                claimed.insert(installed_name);
+                continue;
+            }
+        };
         let acc = groups
-            .entry((valid.url.clone(), valid.commit))
+            .entry((valid.url.clone(), valid.commit.clone()))
             .or_insert_with(|| UpstreamGroupAcc {
                 source_hint: valid.source_hint,
                 include: BTreeSet::new(),
@@ -974,10 +1057,28 @@ fn collect_upstream_lock_skills(
         if valid.upstream != installed_name {
             acc.rename.insert(valid.upstream, installed_name.clone());
         }
+        locked_skills.insert(
+            installed_name.clone(),
+            LockedSkill {
+                source_url: valid.url,
+                git_ref: None,
+                commit: valid.commit,
+                skill_path: validated_path,
+                tree_digest: snapshot.tree_digest,
+                disable_model_invocation: snapshot.disable_model_invocation,
+                allowed_tools: snapshot.allowed_tools,
+                description_bytes: snapshot.description_bytes,
+                scripts: snapshot.scripts,
+            },
+        );
         claimed.insert(installed_name);
     }
 
-    (assign_upstream_ids(groups, used_ids), claimed)
+    (
+        assign_upstream_ids(groups, used_ids),
+        locked_skills,
+        claimed,
+    )
 }
 
 fn assign_upstream_ids(
@@ -1119,8 +1220,8 @@ fn collect_skills(
         .collect();
     let raw_lock = read_skill_lock(home, conflicts);
     let mut used_ids = BTreeSet::new();
-    let (upstream, claimed_from_lock) =
-        collect_upstream_lock_skills(raw_lock, &installed_names, &mut used_ids, conflicts);
+    let (upstream, locked_skills, claimed_from_lock) =
+        collect_upstream_lock_skills(home, raw_lock, &installed_names, &mut used_ids, conflicts);
 
     let shared_root = home.join(".agents").join("skills");
     let mut git_symlink_raw = Vec::new();
@@ -1160,6 +1261,7 @@ fn collect_skills(
 
     ImportedSkillSets {
         upstream,
+        locked_skills,
         git_symlinks,
         local_private,
     }

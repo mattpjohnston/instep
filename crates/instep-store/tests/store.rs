@@ -6,9 +6,11 @@ use std::fs;
 use std::path::Path;
 
 use instep_store::{
-    GitRefTransition, InstepLock, LOCK_SCHEMA_V1, LockedSkill, SecurityDiffReport, SecurityRule,
-    SecuritySeverity, StoreError, diff_skill_trees, hash_skill_tree, parse_lock, serialize_lock,
-    verify_tree_against_lock,
+    CODEX_OVERLAY_OPENAI_YAML, FetchPolicy, GitRefTransition, InstepLock, LOCK_SCHEMA_V1,
+    LockedSkill, ParsedGitSource, SecurityDiffReport, SecurityRule, SecuritySeverity, StoreError,
+    StoreFetchOptions, diff_skill_trees, discover_skills_in_commit, hash_skill_tree,
+    materialize_skill_from_commit, parse_git_source, parse_lock, resolve_locked_skill,
+    serialize_lock, verify_tree_against_lock,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -872,5 +874,433 @@ fn unrelated_command_outside_mcp_section_is_clean() -> TestResult {
             "{config}"
         );
     }
+    Ok(())
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> TestResult<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_AUTHOR_NAME", "Instep Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Instep Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn create_bare_skill_repo(files: &[(&str, &[u8], bool)]) -> TestResult<(TempDir, String)> {
+    let tmp = tempdir()?;
+    let work = tmp.path().join("work");
+    let bare = tmp.path().join("bare.git");
+    fs::create_dir_all(&work)?;
+    fs::create_dir_all(&bare)?;
+    run_git(&bare, &["init", "--bare", "--quiet"])?;
+    run_git(&work, &["init", "--quiet"])?;
+    for &(rel, bytes, exec) in files {
+        let p = work.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, bytes)?;
+        #[cfg(unix)]
+        if exec {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(not(unix))]
+        let _ = exec;
+    }
+    run_git(&work, &["add", "-A"])?;
+    run_git(&work, &["commit", "-m", "init", "--quiet"])?;
+    let sha = run_git(&work, &["rev-parse", "HEAD"])?;
+    run_git(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            &bare.to_string_lossy(),
+            "HEAD:refs/heads/main",
+        ],
+    )?;
+    Ok((tmp, sha))
+}
+
+#[test]
+fn parse_git_source_handles_shorthand_tree_urls_and_rejects_unsafe_inputs() -> TestResult {
+    assert_eq!(
+        parse_git_source("cloudflare/skills")?,
+        ParsedGitSource {
+            repo_url: "https://github.com/cloudflare/skills.git".into(),
+            git_ref: None,
+            subpath: None,
+        }
+    );
+    assert_eq!(
+        parse_git_source("https://github.com/cursor/plugins/tree/main/plugins/cloudflare/skills")?,
+        ParsedGitSource {
+            repo_url: "https://github.com/cursor/plugins.git".into(),
+            git_ref: Some("main".into()),
+            subpath: Some("plugins/cloudflare/skills".into()),
+        }
+    );
+    assert_eq!(
+        parse_git_source("git@github.com:solidjs/solid.git")?,
+        ParsedGitSource {
+            repo_url: "git@github.com:solidjs/solid.git".into(),
+            git_ref: None,
+            subpath: None,
+        }
+    );
+    for bad in [
+        "",
+        "-u=evil",
+        "ext::sh -c id",
+        "file:///etc/passwd",
+        "https://user:pass@github.com/a/b.git",
+        "https://github.com/a/b?token=1",
+        "https://github.com/a/b/tree/main/../escape",
+        "https://github.com/a/b/tree/main/.ssh/keys",
+        "owner/-bad",
+    ] {
+        assert!(parse_git_source(bad).is_err(), "must reject {bad:?}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_writable_recursive(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.is_dir() {
+                        make_writable_recursive(&p);
+                    } else if meta.is_file() {
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn materialize_git_skill_discovers_verifies_builds_overlay_and_detects_tampering() -> TestResult {
+    let (repo_tmp, sha) = create_bare_skill_repo(&[
+        (
+            "skills/rust-craft/SKILL.md",
+            b"---\nname: rust-craft\ndescription: Rust guide\n---\n# Rust\n",
+            false,
+        ),
+        (
+            "skills/rust-craft/scripts/check.sh",
+            b"#!/bin/sh\necho ok\n",
+            true,
+        ),
+        (
+            "skills/manual-deploy/SKILL.md",
+            b"---\nname: manual-deploy\ndisable-model-invocation: true\ndescription: Deploy\n---\n",
+            false,
+        ),
+    ])?;
+    let bare = repo_tmp.path().join("bare.git");
+    let cache = tempdir()?;
+    let opts = StoreFetchOptions::new(cache.path().to_path_buf());
+
+    let discovered = discover_skills_in_commit(
+        &bare,
+        &sha,
+        None,
+        "https://example.invalid/org/skills.git",
+        &opts,
+    )?;
+    let names: Vec<&str> = discovered.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, vec!["manual-deploy", "rust-craft"]);
+
+    let rust_entry = materialize_skill_from_commit(&bare, &sha, "skills/rust-craft", None, &opts)?;
+    assert_eq!(rust_entry.store_dir, rust_entry.effective_dir);
+    assert!(rust_entry.snapshot.scripts.contains_key("scripts/check.sh"));
+    // Published store directories are 0555 so scripts (e.g. Python __pycache__) cannot dirty them.
+    #[cfg(unix)]
+    assert!(
+        fs::create_dir(rust_entry.store_dir.join("scripts/__pycache__")).is_err(),
+        "immutable store subdirectories must be read-only (0555)"
+    );
+
+    let manual_entry =
+        materialize_skill_from_commit(&bare, &sha, "skills/manual-deploy", None, &opts)?;
+    assert!(manual_entry.snapshot.disable_model_invocation);
+    assert!(manual_entry.has_codex_manual_policy);
+    assert_ne!(manual_entry.store_dir, manual_entry.effective_dir);
+    assert!(!manual_entry.store_dir.join("agents/openai.yaml").exists());
+    // Codex ignores symlinked SKILL.md files and resolves SKILL.md's canonical parent to find
+    // agents/openai.yaml: SKILL.md MUST be a real regular file inside the overlay.
+    let overlay_skill_md = manual_entry.effective_dir.join("SKILL.md");
+    let skill_meta = fs::symlink_metadata(&overlay_skill_md)?;
+    assert!(
+        !skill_meta.file_type().is_symlink() && skill_meta.is_file(),
+        "overlay SKILL.md must be a real regular file, not a symlink"
+    );
+    let canon_skill_parent = fs::canonicalize(&overlay_skill_md)?
+        .parent()
+        .ok_or("missing SKILL.md parent")?
+        .to_path_buf();
+    assert_eq!(
+        fs::read_to_string(canon_skill_parent.join("agents/openai.yaml"))?,
+        CODEX_OVERLAY_OPENAI_YAML
+    );
+
+    let locked = LockedSkill {
+        source_url: "https://example.invalid/org/skills.git".into(),
+        git_ref: Some("main".into()),
+        commit: sha.clone(),
+        skill_path: "skills/manual-deploy".into(),
+        tree_digest: manual_entry.snapshot.tree_digest.clone(),
+        disable_model_invocation: true,
+        allowed_tools: manual_entry.snapshot.allowed_tools.clone(),
+        description_bytes: manual_entry.snapshot.description_bytes,
+        scripts: manual_entry.snapshot.scripts.clone(),
+    };
+    let resolved = resolve_locked_skill(&locked, &opts, FetchPolicy::ReadOnlyCache)?;
+    assert!(resolved.cached && resolved.manual_only && resolved.has_codex_manual_policy);
+    assert_eq!(resolved.effective_dir, manual_entry.effective_dir);
+
+    // Tampering with overlay SKILL.md or adding extra files fails closed on subsequent resolution.
+    #[cfg(unix)]
+    {
+        assert!(fs::write(manual_entry.effective_dir.join("extra.txt"), b"evil").is_err());
+        make_writable_recursive(&manual_entry.effective_dir);
+    }
+    fs::write(&overlay_skill_md, b"---\nname: tampered\n---\n")?;
+    assert!(matches!(
+        resolve_locked_skill(&locked, &opts, FetchPolicy::ReadOnlyCache),
+        Err(StoreError::DigestMismatch { .. })
+    ));
+    #[cfg(unix)]
+    make_writable_recursive(cache.path());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn materialize_git_skill_rejects_symlinks_protected_names_and_case_collisions() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlink inside git tree (mode 120000) is rejected before writing store.
+    let tmp = tempdir()?;
+    let work = tmp.path().join("work");
+    let bare = tmp.path().join("bare.git");
+    fs::create_dir_all(work.join("skills/bad"))?;
+    fs::create_dir_all(&bare)?;
+    run_git(&bare, &["init", "--bare", "--quiet"])?;
+    run_git(&work, &["init", "--quiet"])?;
+    fs::write(work.join("skills/bad/SKILL.md"), b"---\nname: bad\n---\n")?;
+    symlink("/etc/passwd", work.join("skills/bad/leak"))?;
+    run_git(&work, &["add", "-A"])?;
+    run_git(&work, &["commit", "-m", "sym", "--quiet"])?;
+    let sha = run_git(&work, &["rev-parse", "HEAD"])?;
+    run_git(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            &bare.to_string_lossy(),
+            "HEAD:refs/heads/main",
+        ],
+    )?;
+
+    let cache = tempdir()?;
+    let opts = StoreFetchOptions::new(cache.path().to_path_buf());
+    assert!(matches!(
+        materialize_skill_from_commit(&bare, &sha, "skills/bad", None, &opts),
+        Err(StoreError::SymlinkRejected { .. })
+    ));
+    assert!(!cache.path().join("store").exists());
+
+    // 2. Protected credential name inside git tree is rejected.
+    let (prot_tmp, prot_sha) = create_bare_skill_repo(&[
+        ("skills/s/SKILL.md", b"---\nname: s\n---\n", false),
+        ("skills/s/auth.json", b"{}", false),
+    ])?;
+    assert!(matches!(
+        materialize_skill_from_commit(
+            &prot_tmp.path().join("bare.git"),
+            &prot_sha,
+            "skills/s",
+            None,
+            &opts
+        ),
+        Err(StoreError::ProtectedPath { .. })
+    ));
+
+    // 3. Sibling case collision (Foo.txt + foo.txt) built via git index works even on APFS.
+    let col_tmp = tempdir()?;
+    let col_repo = col_tmp.path().join("col.git");
+    fs::create_dir_all(&col_repo)?;
+    run_git(&col_repo, &["init", "--bare", "--quiet"])?;
+    let blob_input = col_tmp.path().join("blob.txt");
+    fs::write(&blob_input, b"---\nname: dup\n---\n")?;
+    let blob_oid = run_git(
+        &col_repo,
+        &["hash-object", "-w", &blob_input.to_string_lossy()],
+    )?;
+    for path in [
+        "skills/dup/SKILL.md",
+        "skills/dup/Foo.txt",
+        "skills/dup/foo.txt",
+    ] {
+        run_git(
+            &col_repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob_oid},{path}"),
+            ],
+        )?;
+    }
+    let tree_oid = run_git(&col_repo, &["write-tree"])?;
+    let col_sha = run_git(&col_repo, &["commit-tree", &tree_oid, "-m", "collision"])?;
+    assert!(matches!(
+        materialize_skill_from_commit(&col_repo, &col_sha, "skills/dup", None, &opts),
+        Err(StoreError::CaseCollision { .. })
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn manual_overlay_handles_uppercase_agents_dir_and_offline_rebuild() -> TestResult {
+    let (repo_tmp, sha) = create_bare_skill_repo(&[
+        (
+            "skills/manual-case/SKILL.md",
+            b"---\nname: manual-case\ndisable-model-invocation: true\ndescription: Case test\n---\n",
+            false,
+        ),
+        ("skills/manual-case/Agents/helper.md", b"# Helper\n", false),
+    ])?;
+    let bare = repo_tmp.path().join("bare.git");
+    let cache = tempdir()?;
+    let opts = StoreFetchOptions::new(cache.path().to_path_buf());
+
+    let entry = materialize_skill_from_commit(&bare, &sha, "skills/manual-case", None, &opts)?;
+    assert!(entry.has_codex_manual_policy);
+    assert_ne!(entry.store_dir, entry.effective_dir);
+    assert!(
+        !entry.store_dir.join("Agents/openai.yaml").exists(),
+        "immutable store Agents/ must never be mutated by overlay generation"
+    );
+    assert_eq!(
+        fs::read_to_string(entry.effective_dir.join("agents/openai.yaml"))?,
+        CODEX_OVERLAY_OPENAI_YAML
+    );
+    assert_eq!(
+        fs::read_to_string(entry.effective_dir.join("agents/helper.md"))?,
+        "# Helper\n"
+    );
+
+    let locked = LockedSkill {
+        source_url: "https://example.invalid/org/skills.git".into(),
+        git_ref: Some("main".into()),
+        commit: sha,
+        skill_path: "skills/manual-case".into(),
+        tree_digest: entry.snapshot.tree_digest.clone(),
+        disable_model_invocation: true,
+        allowed_tools: entry.snapshot.allowed_tools.clone(),
+        description_bytes: entry.snapshot.description_bytes,
+        scripts: entry.snapshot.scripts.clone(),
+    };
+    verify_tree_against_lock(&entry.store_dir, &locked)?;
+
+    // Remove the overlay while keeping the verified store intact.
+    make_writable_recursive(&cache.path().join("overlays"));
+    fs::remove_dir_all(cache.path().join("overlays"))?;
+
+    // ReadOnlyCache must NOT recreate the overlay and must report cached = false.
+    let ro = resolve_locked_skill(&locked, &opts, FetchPolicy::ReadOnlyCache)?;
+    assert!(!ro.cached);
+    assert!(!cache.path().join("overlays").exists());
+
+    // OfflineCache MUST rebuild the overlay locally without any network call.
+    let offline = resolve_locked_skill(&locked, &opts, FetchPolicy::OfflineCache)?;
+    assert!(offline.cached && offline.has_codex_manual_policy);
+    assert_eq!(
+        fs::read_to_string(offline.effective_dir.join("agents/openai.yaml"))?,
+        CODEX_OVERLAY_OPENAI_YAML
+    );
+
+    // A manual-only skill whose `agents` entry is a regular file must skip overlay cleanly.
+    let (file_tmp, file_sha) = create_bare_skill_repo(&[
+        (
+            "skills/agents-file/SKILL.md",
+            b"---\nname: agents-file\ndisable-model-invocation: true\n---\n",
+            false,
+        ),
+        ("skills/agents-file/agents", b"not a directory\n", false),
+    ])?;
+    let file_entry = materialize_skill_from_commit(
+        &file_tmp.path().join("bare.git"),
+        &file_sha,
+        "skills/agents-file",
+        None,
+        &opts,
+    )?;
+    assert_eq!(file_entry.store_dir, file_entry.effective_dir);
+    assert!(!file_entry.has_codex_manual_policy);
+
+    make_writable_recursive(cache.path());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn git_timeout_kills_process_group_promptly_without_hanging() -> TestResult {
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let _server = std::thread::spawn(move || {
+        // Hold accepted sockets open without sending any HTTP response so git-remote-http blocks.
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept() {
+            held.push(stream);
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    });
+
+    let cache = tempdir()?;
+    let opts = StoreFetchOptions {
+        cache_dir: cache.path().to_path_buf(),
+        timeout: Duration::from_secs(1),
+    };
+    let start = Instant::now();
+    let res = instep_store::resolve_remote_ref(
+        &format!("http://127.0.0.1:{port}/hang.git"),
+        Some("HEAD"),
+        &opts,
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(res, Err(StoreError::GitTimeout { .. })),
+        "expected GitTimeout, got {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "timeout cleanup must return promptly without hanging (took {elapsed:?})"
+    );
     Ok(())
 }

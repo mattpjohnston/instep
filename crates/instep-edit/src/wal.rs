@@ -3199,6 +3199,9 @@ pub(crate) fn symlink_converged_for_plan(
     expected_src: &Path,
     all_ops: &[PlanOp],
 ) -> bool {
+    if fs::metadata(dst).is_err() {
+        return false;
+    }
     if symlink_already_matches(dst, expected_src) {
         return true;
     }

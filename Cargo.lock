@@ -319,6 +319,7 @@ name = "instep-discover"
 version = "0.1.0-dev"
 dependencies = [
  "instep-core",
+ "instep-store",
  "jsonc-parser",
  "serde",
  "serde_json",

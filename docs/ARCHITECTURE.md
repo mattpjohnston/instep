@@ -9,7 +9,7 @@ crates/
 ├── instep-core/      # Pure types, diagnostics, 6-layer L0-L5 manifest resolver, taint lattice, planner, and host-diff engine (no I/O, clock, or network)
 ├── instep-discover/  # Read-only filesystem and allowlist config scanner, path normalizer, and `init --import` starter manifest generator
 ├── instep-edit/      # Comment-preserving TOML/JSONC writers, strict-JSON key-slice + CAS guard for ~/.claude.json, ownership ledger, and secret-free WAL
-├── instep-store/     # Confined O_NOFOLLOW `agent-tree-v1` SHA-256 tree hashing, `instep.lock/v1` verification, and SEC-001..SEC-010 security diff rules
+├── instep-store/     # Confined O_NOFOLLOW `agent-tree-v1` SHA-256 tree hashing, bare-mirror git store cache, read-only Codex overlays, `instep.lock/v1` verification, and SEC-001..SEC-010 security diff rules
 └── instep-cli/       # CLI argument parsing, human tables, JSON output, schema generator, and exit codes
 ```
 
@@ -43,9 +43,10 @@ Later milestones add `instep-probes` for opt-in native CLI and read-only MCP `to
 
 ## Content-addressed store and security diff (`instep-store`)
 
-`instep-store` pins and audits staged skill trees offline:
+`instep-store` pins, fetches, verifies, and audits skill trees:
 
 - **Confined tree hashing (`walk.rs`, `tree.rs`).** Walks directories via `openat` + `O_NOFOLLOW` on Unix, rejecting symlinks, special files (FIFOs/sockets/devices), protected credential filenames, control characters, Windows reserved names, and APFS/NTFS case collisions. Produces canonical `agent-tree-v1` SHA-256 digests over sorted POSIX paths, executable bits, and raw bytes, plus parsed `SKILL.md` frontmatter metadata (`disable-model-invocation`, `allowed-tools`, decoded description bytes) and `.mcp.json` / `hooks:` digests.
+- **Bare-mirror git store and read-only overlays (`fetch.rs`).** Fetches pinned commits into file-locked bare mirrors under `${XDG_CACHE_HOME}/instep/git/` without checking out an untrusted working tree, streams validated blobs under size and timeout caps into read-only `store/<hex>` directories (`0555` dirs, `0444`/`0555` files), and builds sibling read-only `overlays/<hex>-codex-manual` directories with a real read-only `SKILL.md` copy and `agents/openai.yaml` sidecar so Codex loads manual-only git skills without mutating immutable store trees.
 - **Deterministic lockfile (`lock.rs`).** Reads, validates, writes, and verifies `instep.lock/v1` with credential-free URL checks and 40/64-character hex commit SHA enforcement.
 - **Security diff rules (`diff.rs`, `signals.rs`).** Evaluates `SEC-001` through `SEC-010` across two staged trees and optional git-ref transitions, failing closed on `MEDIUM` and higher findings until explicitly approved.
 

@@ -101,12 +101,8 @@ fn children(dir: Directory, prefix: String) -> Result<Frame, StoreError> {
     let entries = dir.entries().map_err(|e| io_error(Path::new(&prefix), e))?;
     for (name, kind) in entries {
         let path = Path::new(&prefix).join(&name);
-        let name = validate(&path)?;
-        let folded: String = name
-            .nfc()
-            .flat_map(char::to_lowercase)
-            .flat_map(char::to_uppercase)
-            .collect();
+        let name = validate_entry_name(&path)?;
+        let folded = fold_case_key(name);
         if !seen.insert(folded) {
             return Err(StoreError::CaseCollision { path });
         }
@@ -119,6 +115,13 @@ fn children(dir: Directory, prefix: String) -> Result<Frame, StoreError> {
     }
     names.sort_unstable();
     Ok((dir, prefix, names.into_iter()))
+}
+
+pub(crate) fn fold_case_key(name: &str) -> String {
+    name.nfc()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 fn is_protected_name(name: &str) -> bool {
@@ -156,7 +159,7 @@ fn validate_root_component(root: &Path, raw: &std::ffi::OsStr) -> Result<(), Sto
     Ok(())
 }
 
-fn validate(path: &Path) -> Result<&str, StoreError> {
+pub(crate) fn validate_entry_name(path: &Path) -> Result<&str, StoreError> {
     let invalid = || StoreError::InvalidPathComponent { path: path.into() };
     let name = path
         .file_name()

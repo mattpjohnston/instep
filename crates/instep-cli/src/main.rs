@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod git_skills;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
@@ -22,7 +24,7 @@ use instep_discover::{
     DiscoverError, DiscoverOptions, ImportError, ImportSummary, ManifestReadError,
     SkillResolveError, detect_installed_harnesses, detect_linux_distro, discover_host,
     import_host_setup_with_config_dir, normalize_home_path, read_manifest_file,
-    resolve_binary_in_path, resolve_local_skills, verify_repo_local_gitignored,
+    resolve_binary_in_path, verify_repo_local_gitignored,
 };
 use instep_edit::{
     ApplyHooks, ApplyReport, EditError, RollbackReport, apply_plan,
@@ -31,10 +33,12 @@ use instep_edit::{
     populate_skill_dir_aliases, resume_tx, rollback_tx,
 };
 use instep_store::{
-    GitRefTransition, InstepLock, LOCK_SCHEMA_V1, LockedSkill, SecurityDiffReport,
+    FetchPolicy, GitRefTransition, InstepLock, LOCK_SCHEMA_V1, LockedSkill, SecurityDiffReport,
     SecuritySeverity, StoreError, diff_skill_trees, hash_skill_tree, parse_lock, serialize_lock,
     validate_commit_sha, validate_source_url, verify_tree_against_lock,
 };
+
+use crate::git_skills::{SkillMaterializeContext, resolve_all_skills, resolve_cache_dir};
 
 /// Inspect and align coding-agent setups across harnesses and machines.
 #[derive(Debug, Parser)]
@@ -159,9 +163,24 @@ struct ExplainArgs {
 }
 
 #[derive(Debug, Args)]
+struct StoreArgs {
+    /// Path to the global `instep.lock` file (default: sibling of `--profile` or `${XDG_CONFIG_HOME}/instep/instep.lock`).
+    #[arg(long)]
+    lock: Option<PathBuf>,
+    /// Path to the repository `instep.lock` file (default: `${REPO_ROOT}/.agents/instep.lock`).
+    #[arg(long)]
+    repo_lock: Option<PathBuf>,
+    /// Directory storing git mirrors, immutable content-addressed skills, and Codex overlays (default: `${XDG_CACHE_HOME}/instep`).
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct PlanArgs {
     #[command(flatten)]
     manifest: ManifestArgs,
+    #[command(flatten)]
+    store: StoreArgs,
     /// Directory storing the ownership ledger and WAL journals (default: `${XDG_STATE_HOME}/instep`).
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -171,9 +190,14 @@ struct PlanArgs {
 struct ApplyArgs {
     #[command(flatten)]
     manifest: ManifestArgs,
+    #[command(flatten)]
+    store: StoreArgs,
     /// Resume an unfinished transaction journal instead of starting a new apply.
     #[arg(long)]
     resume: bool,
+    /// Forbid network git fetches; fail closed if any locked git skill is missing from local cache.
+    #[arg(long)]
+    offline: bool,
     /// Directory storing the ownership ledger and WAL journals (default: `${XDG_STATE_HOME}/instep`).
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -308,6 +332,10 @@ fn is_missing_input_error(err: &anyhow::Error) -> bool {
             || matches!(
                 cause.downcast_ref::<SkillResolveError>(),
                 Some(SkillResolveError::NotFound { .. })
+            )
+            || matches!(
+                cause.downcast_ref::<StoreError>(),
+                Some(StoreError::SkillNotCached { .. })
             )
             || matches!(
                 cause.downcast_ref::<StoreError>(),
@@ -470,11 +498,19 @@ fn run_init(cli: &Cli, args: &InitArgs, stdout: &mut impl Write) -> Result<ExitC
 
     let profile_path = out_dir.join("profile.toml");
     let local_path = out_dir.join("local.toml");
+    let lock_path = out_dir.join("instep.lock");
     ensure_safe_init_target(&profile_path, &options.home_dir, args.force)?;
     ensure_safe_init_target(&local_path, &options.home_dir, args.force)?;
 
     let profile_existed = fs::symlink_metadata(&profile_path).is_ok();
+    let local_existed = fs::symlink_metadata(&local_path).is_ok();
     let bundle = import_host_setup_with_config_dir(&options, Some(&out_dir))?;
+
+    let rendered_lock = bundle.lock_json.as_deref();
+    if rendered_lock.is_some() {
+        ensure_safe_init_target(&lock_path, &options.home_dir, args.force)?;
+    }
+
     write_file_atomically(&profile_path, &bundle.profile_toml)?;
     if let Err(err) = write_file_atomically(&local_path, &bundle.local_toml) {
         if !profile_existed {
@@ -482,21 +518,42 @@ fn run_init(cli: &Cli, args: &InitArgs, stdout: &mut impl Write) -> Result<ExitC
         }
         return Err(err);
     }
+    if let Some(lock_json) = rendered_lock
+        && let Err(err) = write_file_atomically(&lock_path, lock_json)
+    {
+        if !profile_existed {
+            let _ = fs::remove_file(&profile_path);
+        }
+        if !local_existed {
+            let _ = fs::remove_file(&local_path);
+        }
+        return Err(err);
+    }
 
     let norm_out = normalize_home_path(&out_dir, &options.home_dir);
     let norm_profile = normalize_home_path(&profile_path, &options.home_dir);
     let norm_local = normalize_home_path(&local_path, &options.home_dir);
+    let norm_lock = rendered_lock.map(|_| normalize_home_path(&lock_path, &options.home_dir));
 
     if cli.json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "out_dir": norm_out,
             "profile_path": norm_profile,
             "local_path": norm_local,
             "summary": bundle.summary,
         });
+        if let (Some(lp), Some(map)) = (&norm_lock, payload.as_object_mut()) {
+            map.insert("lock_path".to_owned(), serde_json::json!(lp));
+        }
         writeln!(stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
     } else {
-        render_init_summary(&norm_profile, &norm_local, &bundle.summary, stdout)?;
+        render_init_summary(
+            &norm_profile,
+            &norm_local,
+            norm_lock.as_deref(),
+            &bundle.summary,
+            stdout,
+        )?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -504,6 +561,7 @@ fn run_init(cli: &Cli, args: &InitArgs, stdout: &mut impl Write) -> Result<ExitC
 fn render_init_summary(
     profile_path: &str,
     local_path: &str,
+    lock_path: Option<&str>,
     summary: &ImportSummary,
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -514,6 +572,9 @@ fn render_init_summary(
     )?;
     writeln!(out, "  wrote {profile_path} (L0 tracked starter)")?;
     writeln!(out, "  wrote {local_path} (L3 local-private)")?;
+    if let Some(lp) = lock_path {
+        writeln!(out, "  wrote {lp} (instep.lock/v1 hashed from local copy)")?;
+    }
     writeln!(out)?;
     writeln!(
         out,
@@ -592,11 +653,34 @@ fn resolve_state_dir(cli: &Cli, explicit: Option<&PathBuf>, home_dir: &Path) -> 
     Ok(home_dir.join(".local").join("state").join("instep"))
 }
 
+fn resolve_global_lock_path(
+    cli: &Cli,
+    manifest: &ManifestArgs,
+    store: &StoreArgs,
+    home_dir: &Path,
+) -> Result<PathBuf> {
+    if let Some(explicit) = &store.lock {
+        return absolutize_path(explicit);
+    }
+    if let Some(profile) = &manifest.profile {
+        let abs = absolutize_path(profile)?;
+        if let Some(parent) = abs.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return Ok(parent.join("instep.lock"));
+        }
+    }
+    Ok(resolve_config_dir(cli, None, home_dir)?.join("instep.lock"))
+}
+
 fn build_filtered_plan(
     cli: &Cli,
     options: &DiscoverOptions,
     manifest: &ManifestArgs,
+    store: &StoreArgs,
     state_dir: &Path,
+    fetch_policy: FetchPolicy,
+    require_cached: bool,
 ) -> Result<ProjectionPlan> {
     let snapshot = discover_host(options)?;
     let harnesses_installed: BTreeSet<HarnessId> = snapshot
@@ -610,7 +694,26 @@ fn build_filtered_plan(
     let vars = build_interpolation_vars(cli, options, manifest, &inputs)?;
     let resolved = resolve_layers(&inputs, &facts, &vars)?;
     let repo_root_path = vars.repo_root.as_deref().map(Path::new);
-    let materialized = resolve_local_skills(&resolved, &options.home_dir, repo_root_path)?;
+    let global_lock_path = resolve_global_lock_path(cli, manifest, store, &options.home_dir)?;
+    let repo_lock_path = match &store.repo_lock {
+        Some(p) => Some(absolutize_path(p)?),
+        None => repo_root_path.map(|r| r.join(".agents").join("instep.lock")),
+    };
+    let cache_dir = resolve_cache_dir(
+        store.cache_dir.as_ref(),
+        cli.home.is_some(),
+        &options.home_dir,
+    )?;
+    let mat_ctx = SkillMaterializeContext {
+        home: &options.home_dir,
+        repo_root: repo_root_path,
+        global_lock_path: &global_lock_path,
+        repo_lock_path: repo_lock_path.as_deref(),
+        cache_dir: &cache_dir,
+        fetch_policy,
+        require_cached,
+    };
+    let materialized = resolve_all_skills(&resolved, &mat_ctx)?;
     let ledger = load_ledger(state_dir)?;
     let mut plan_paths = plan_paths_from_discover_options(options);
     plan_paths.repo_root = vars.repo_root;
@@ -626,7 +729,15 @@ fn run_plan(cli: &Cli, args: &PlanArgs, stdout: &mut impl Write) -> Result<ExitC
     if let Some(txid) = find_unfinished_tx(&state_dir)? {
         return Err(EditError::UnfinishedTransaction { txid }.into());
     }
-    let plan = build_filtered_plan(cli, &options, &args.manifest, &state_dir)?;
+    let plan = build_filtered_plan(
+        cli,
+        &options,
+        &args.manifest,
+        &args.store,
+        &state_dir,
+        FetchPolicy::ReadOnlyCache,
+        false,
+    )?;
 
     if cli.json {
         writeln!(stdout, "{}", serde_json::to_string_pretty(&plan)?)?;
@@ -653,7 +764,20 @@ fn run_apply(cli: &Cli, args: &ApplyArgs, stdout: &mut impl Write) -> Result<Exi
             return Err(EditError::UnfinishedTransaction { txid }.into());
         }
     } else {
-        let plan = build_filtered_plan(cli, &options, &args.manifest, &state_dir)?;
+        let fetch_policy = if args.offline {
+            FetchPolicy::OfflineCache
+        } else {
+            FetchPolicy::FetchMissing
+        };
+        let plan = build_filtered_plan(
+            cli,
+            &options,
+            &args.manifest,
+            &args.store,
+            &state_dir,
+            fetch_policy,
+            args.offline,
+        )?;
         apply_plan(&plan, &state_dir, &options.home_dir, false, &hooks)?
     };
 
@@ -1122,16 +1246,28 @@ fn parse_bin_overrides(entries: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(bins)
 }
 
-fn absolutize_path(path: &Path) -> Result<PathBuf> {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return Ok(canon);
+pub(crate) fn absolutize_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("could not determine current working directory")?
+            .join(path)
+    };
+    let resolved = canonicalize_deepest_existing(&abs);
+    if resolved.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        let normalized = PathBuf::from(instep_core::normalize_plan_path(
+            &resolved.to_string_lossy(),
+        ));
+        Ok(canonicalize_deepest_existing(&normalized))
+    } else {
+        Ok(resolved)
     }
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    Ok(env::current_dir()
-        .context("could not determine current working directory")?
-        .join(path))
 }
 
 fn path_to_posix(path: &Path) -> String {

@@ -4781,6 +4781,362 @@ fn cli_cross_scope_dual_undeclare_in_single_apply_removes_and_rolls_back() -> Te
     Ok(())
 }
 
+#[cfg(unix)]
+fn create_offline_bare_skill_repo(
+    files: &[(&str, &[u8], bool)],
+) -> Result<(TempDir, String), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new()?;
+    let work = tmp.path().join("work");
+    let bare = tmp.path().join("bare.git");
+    fs::create_dir_all(&work)?;
+    fs::create_dir_all(&bare)?;
+    let run_git = |dir: &Path, args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_AUTHOR_NAME", "Instep Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Instep Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    };
+    run_git(&bare, &["init", "--bare", "--quiet"])?;
+    run_git(&work, &["init", "--quiet"])?;
+    for &(rel, bytes, exec) in files {
+        let p = work.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, bytes)?;
+        if exec {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    run_git(&work, &["add", "-A"])?;
+    run_git(&work, &["commit", "-m", "init", "--quiet"])?;
+    let sha = run_git(&work, &["rev-parse", "HEAD"])?;
+    run_git(
+        &work,
+        &[
+            "push",
+            "--quiet",
+            &bare.to_string_lossy(),
+            "HEAD:refs/heads/main",
+        ],
+    )?;
+    Ok((tmp, sha))
+}
+
+#[cfg(unix)]
+fn run_instep_with_git_rewrite(
+    args: &[&str],
+    home: &Path,
+    repo: &Path,
+    state: &Path,
+    cache: &Path,
+    fake_url: &str,
+    bare_dir: &Path,
+) -> std::io::Result<std::process::Output> {
+    let bare_url = format!("file://{}", bare_dir.to_string_lossy());
+    Command::new(instep_bin())
+        .args(args)
+        .arg("--home")
+        .arg(home)
+        .arg("--cwd")
+        .arg(repo)
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--cache-dir")
+        .arg(cache)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("url.{bare_url}.insteadOf"))
+        .env("GIT_CONFIG_VALUE_0", fake_url)
+        .output()
+}
+
+#[cfg(unix)]
+fn run_git_lock_skill(
+    work: &Path,
+    rel: &str,
+    name: &str,
+    fake_url: &str,
+    sha: &str,
+    lock_path: &Path,
+    home: &Path,
+) -> TestResult {
+    let out = Command::new(instep_bin())
+        .args(["lock"])
+        .arg(work.join(rel))
+        .args(["--name", name, "--source-url", fake_url, "--commit", sha])
+        .args(["--skill-path", rel, "--out"])
+        .arg(lock_path)
+        .args(["--home"])
+        .arg(home)
+        .output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "lock failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_git_skill_plan_apply_overlay_scan_and_rollback() -> TestResult {
+    let fake_url = "https://github.com/example-org/skills.git";
+    let (upstream, sha) = create_offline_bare_skill_repo(&[
+        (
+            "skills/rust-craft/SKILL.md",
+            b"---\nname: rust-craft\ndescription: Rust guide\n---\n# Rust\n",
+            false,
+        ),
+        (
+            "skills/rust-craft/scripts/check.sh",
+            b"#!/bin/sh\necho ok\n",
+            true,
+        ),
+        (
+            "skills/manual-deploy/SKILL.md",
+            b"---\nname: manual-deploy\ndisable-model-invocation: true\ndescription: Manual\n---\n",
+            false,
+        ),
+    ])?;
+    let bare = upstream.path().join("bare.git");
+    let work = upstream.path().join("work");
+
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".gemini"))?;
+
+    let lock_path = home.join(".config/instep/instep.lock");
+    run_git_lock_skill(
+        &work,
+        "skills/rust-craft",
+        "my-rust",
+        fake_url,
+        &sha,
+        &lock_path,
+        &home,
+    )?;
+    run_git_lock_skill(
+        &work,
+        "skills/manual-deploy",
+        "manual-deploy",
+        fake_url,
+        &sha,
+        &lock_path,
+        &home,
+    )?;
+
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        &format!(
+            "schema = \"instep.manifest/v1\"\n\n[[skills]]\nid = \"upstream\"\nsource = {{ kind = \"git\", url = \"example-org/skills\", ref = \"{sha}\" }}\ninclude = [\"rust-craft\", \"manual-deploy\"]\nrename = {{ \"rust-craft\" = \"my-rust\" }}\n"
+        ),
+    )?;
+
+    let run_rw = |args: &[&str]| {
+        run_instep_with_git_rewrite(args, &home, &repo, &state, &cache, fake_url, &bare)
+    };
+    let plan1 = run_rw(&["plan", "--json"])?;
+    assert_eq!(plan1.status.code(), Some(1));
+    let plan1_doc: ProjectionPlan = serde_json::from_slice(&plan1.stdout)?;
+    assert!(
+        plan1_doc.skips.is_empty(),
+        "uncached manual-only git skill must not emit misleading sidecar skip warning: {:?}",
+        plan1_doc.skips
+    );
+    assert!(!cache.exists(), "plan must not create cache directory");
+    assert_eq!(
+        run_rw(&["apply", "--offline", "--json"])?.status.code(),
+        Some(3)
+    );
+
+    let apply1 = run_rw(&["apply", "--json"])?;
+    assert_eq!(
+        apply1.status.code(),
+        Some(0),
+        "apply failed: {}",
+        String::from_utf8_lossy(&apply1.stderr)
+    );
+    let txid = serde_json::from_slice::<ApplyReport>(&apply1.stdout)?
+        .txid
+        .ok_or("expected txid")?;
+    assert_eq!(run_rw(&["plan", "--json"])?.status.code(), Some(0));
+    assert_eq!(
+        run_rw(&["apply", "--offline", "--json"])?.status.code(),
+        Some(0)
+    );
+    assert_manual_store_immutable_and_rollback(&lock_path, &cache, &home, &repo, &state, &txid)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_manual_store_immutable_and_rollback(
+    lock_path: &Path,
+    cache: &Path,
+    home: &Path,
+    repo: &Path,
+    state: &Path,
+    txid: &str,
+) -> TestResult {
+    assert!(home.join(".agents/skills/my-rust/SKILL.md").exists());
+    assert!(home.join(".claude/skills/my-rust/SKILL.md").exists());
+    // Codex discovers skills via real SKILL.md and resolves its canonical parent for agents/openai.yaml.
+    let manual_skill_md = home.join(".agents/skills/manual-deploy/SKILL.md");
+    assert!(
+        !fs::symlink_metadata(&manual_skill_md)?
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::canonicalize(&manual_skill_md)?
+            .parent()
+            .ok_or("missing parent")?
+            .join("agents/openai.yaml")
+            .exists()
+    );
+    let scan = Command::new(instep_bin())
+        .args(["scan", "--json", "--home"])
+        .arg(home)
+        .args(["--cwd"])
+        .arg(repo)
+        .output()?;
+    assert_eq!(scan.status.code(), Some(0));
+
+    let lock_doc = instep_store::parse_lock(&fs::read_to_string(lock_path)?)?;
+    let manual_locked = lock_doc
+        .skills
+        .get("manual-deploy")
+        .ok_or("missing manual-deploy lock")?;
+    let store_dir = instep_store::store_dir_for_digest(cache, &manual_locked.tree_digest)?;
+    assert!(!store_dir.join("agents/openai.yaml").exists());
+    let verify = Command::new(instep_bin())
+        .args(["lock"])
+        .arg(&store_dir)
+        .args(["--name", "manual-deploy", "--verify"])
+        .arg(lock_path)
+        .args(["--home"])
+        .arg(home)
+        .output()?;
+    assert_eq!(verify.status.code(), Some(0));
+
+    let rb = run_instep_reconcile(&["rollback", txid, "--json"], home, repo, state)?;
+    assert_eq!(rb.status.code(), Some(0));
+    assert!(fs::symlink_metadata(home.join(".agents/skills/my-rust")).is_err());
+    assert!(fs::symlink_metadata(home.join(".agents/skills/manual-deploy")).is_err());
+    make_writable_recursive(cache);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_git_skill_refusals_tamper_detection_and_repo_lock() -> TestResult {
+    let fake_url = "https://github.com/example-org/repo-skills.git";
+    let (upstream, sha) = create_offline_bare_skill_repo(&[(
+        "plugins/demo/SKILL.md",
+        b"---\nname: demo\ndescription: Repo skill\n---\n",
+        false,
+    )])?;
+    let bare = upstream.path().join("bare.git");
+    let work = upstream.path().join("work");
+
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+
+    let run_rw = |args: &[&str]| {
+        run_instep_with_git_rewrite(args, &home, &repo, &state, &cache, fake_url, &bare)
+    };
+    let profile = home.join(".config/instep/profile.toml");
+    write_file(
+        &profile,
+        "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"bad\"\nsource = { kind = \"git\", url = \"example-org/repo-skills\", ref = \"main\" }\n",
+    )?;
+    assert_eq!(run_rw(&["plan", "--json"])?.status.code(), Some(2));
+
+    write_file(
+        &profile,
+        &format!(
+            "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"missing\"\nsource = {{ kind = \"git\", url = \"example-org/repo-skills\", ref = \"{sha}\" }}\n"
+        ),
+    )?;
+    assert_eq!(run_rw(&["plan", "--json"])?.status.code(), Some(2));
+
+    write_file(&profile, "schema = \"instep.manifest/v1\"\n")?;
+    let repo_lock = repo.join(".agents/instep.lock");
+    run_git_lock_skill(
+        &work,
+        "plugins/demo",
+        "demo",
+        fake_url,
+        &sha,
+        &repo_lock,
+        &home,
+    )?;
+
+    write_file(
+        &repo.join(".agents/manifest.toml"),
+        &format!(
+            "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"repo-git\"\nsource = {{ kind = \"git\", url = \"https://github.com/example-org/repo-skills/tree/main/plugins/demo\", ref = \"{sha}\" }}\n"
+        ),
+    )?;
+    let apply_repo = run_rw(&["apply", "--json"])?;
+    assert_eq!(
+        apply_repo.status.code(),
+        Some(0),
+        "repo git apply failed: {}",
+        String::from_utf8_lossy(&apply_repo.stderr)
+    );
+    assert!(repo.join(".agents/skills/demo/SKILL.md").exists());
+    assert!(repo.join(".claude/skills/demo/SKILL.md").exists());
+
+    let mut parsed: serde_json::Value = serde_json::from_str(&fs::read_to_string(&repo_lock)?)?;
+    if let Some(map) = parsed
+        .pointer_mut("/skills/demo")
+        .and_then(|v| v.as_object_mut())
+    {
+        map.insert(
+            "tree_digest".to_owned(),
+            serde_json::json!(format!("agent-tree-v1:sha256:{}", "0".repeat(64))),
+        );
+    }
+    write_file(&repo_lock, &serde_json::to_string_pretty(&parsed)?)?;
+    let tamper_out = run_rw(&["apply", "--json"])?;
+    assert_eq!(tamper_out.status.code(), Some(2));
+    let tamper_err = String::from_utf8_lossy(&tamper_out.stderr);
+    assert!(
+        tamper_err.contains("demo") && tamper_err.contains("cache"),
+        "tamper error must name the skill and cache path, got: {tamper_err}"
+    );
+    make_writable_recursive(&cache);
+    Ok(())
+}
+
 #[test]
 #[cfg(unix)]
 fn cli_post_apply_skill_dir_alias_preserves_and_migrates_ownership() -> TestResult {
@@ -4856,5 +5212,272 @@ fn cli_post_apply_skill_dir_alias_preserves_and_migrates_ownership() -> TestResu
         Some(0)
     );
     assert!(fs::read_to_string(home.join("x/foo/SKILL.md"))?.contains("description: v1"));
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_git_skill_relative_cache_git_dir_isolation_cache_repair_and_offline_overlay() -> TestResult {
+    let fake_url = "https://github.com/example-org/hardening.git";
+    let (upstream, sha) = create_offline_bare_skill_repo(&[(
+        "skills/manual-safe/SKILL.md",
+        b"---\nname: manual-safe\ndisable-model-invocation: true\ndescription: Manual\n---\n",
+        false,
+    )])?;
+    let bare = upstream.path().join("bare.git");
+    let work = upstream.path().join("work");
+    let bare_url = format!("file://{}", bare.to_string_lossy());
+
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let caller_sub = tmp.path().join("caller/sub");
+    let unrelated = tmp.path().join("unrelated-git-repo");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&caller_sub)?;
+    fs::create_dir_all(&unrelated)?;
+    fs::create_dir_all(home.join(".codex"))?;
+
+    // Create an unrelated normal git worktree and pass its .git via GIT_DIR to prove Instep
+    // never converts or pollutes an inherited GIT_DIR.
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&unrelated)
+            .args(["init", "--quiet"])
+            .status()?
+            .success()
+    );
+    write_file(&unrelated.join("README.md"), "untouched\n")?;
+
+    let lock_path = home.join(".config/instep/instep.lock");
+    run_git_lock_skill(
+        &work,
+        "skills/manual-safe",
+        "manual-safe",
+        fake_url,
+        &sha,
+        &lock_path,
+        &home,
+    )?;
+    write_file(
+        &home.join(".config/instep/profile.toml"),
+        &format!(
+            "schema = \"instep.manifest/v1\"\n[[skills]]\nid = \"h\"\nsource = {{ kind = \"git\", url = \"example-org/hardening\", ref = \"{sha}\" }}\n"
+        ),
+    )?;
+
+    // 1. First apply with relative non-existent `--cache-dir ../rel-cache` + inherited GIT_DIR.
+    let apply1 = Command::new(instep_bin())
+        .current_dir(&caller_sub)
+        .args(["apply", "--json", "--home"])
+        .arg(&home)
+        .args(["--cwd"])
+        .arg(&repo)
+        .args(["--state-dir"])
+        .arg(&state)
+        .args(["--cache-dir", "../rel-cache"])
+        .env("GIT_DIR", unrelated.join(".git"))
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("url.{bare_url}.insteadOf"))
+        .env("GIT_CONFIG_VALUE_0", fake_url)
+        .output()?;
+    assert_eq!(
+        apply1.status.code(),
+        Some(0),
+        "first apply with relative --cache-dir and GIT_DIR failed: {}",
+        String::from_utf8_lossy(&apply1.stderr)
+    );
+    let rel_cache = tmp.path().join("caller/rel-cache");
+    assert!(rel_cache.join("store").is_dir());
+    let bare_cfg = Command::new("git")
+        .arg("-C")
+        .arg(&unrelated)
+        .args(["config", "--get", "core.bare"])
+        .output()?;
+    assert_eq!(
+        String::from_utf8_lossy(&bare_cfg.stdout).trim(),
+        "false",
+        "inherited GIT_DIR repo must never be converted to bare"
+    );
+
+    // 2. Deleting cache turns managed symlinks dangling: `plan` must exit 1 (not 0), `apply` repairs.
+    assert_cache_repair_and_offline_overlay(&home, &repo, &state, &rel_cache, fake_url, &bare)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_writable_recursive(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.is_dir() {
+                        make_writable_recursive(&p);
+                    } else if meta.is_file() {
+                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_cache_repair_and_offline_overlay(
+    home: &Path,
+    repo: &Path,
+    state: &Path,
+    rel_cache: &Path,
+    fake_url: &str,
+    bare: &Path,
+) -> TestResult {
+    make_writable_recursive(rel_cache);
+    fs::remove_dir_all(rel_cache)?;
+    let plan_after_del = run_instep_with_git_rewrite(
+        &["plan", "--json"],
+        home,
+        repo,
+        state,
+        rel_cache,
+        fake_url,
+        bare,
+    )?;
+    assert_eq!(
+        plan_after_del.status.code(),
+        Some(1),
+        "plan must report drift when cached store target is deleted"
+    );
+    let repair = run_instep_with_git_rewrite(
+        &["apply", "--json"],
+        home,
+        repo,
+        state,
+        rel_cache,
+        fake_url,
+        bare,
+    )?;
+    assert_eq!(
+        repair.status.code(),
+        Some(0),
+        "apply must repair deleted cache: {}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    assert!(
+        home.join(".agents/skills/manual-safe/agents/openai.yaml")
+            .exists()
+    );
+
+    // 3. Deleting only overlays/ while store/ remains: `apply --offline` rebuilds locally with no network.
+    make_writable_recursive(&rel_cache.join("overlays"));
+    fs::remove_dir_all(rel_cache.join("overlays"))?;
+    let offline_repair = Command::new(instep_bin())
+        .args(["apply", "--offline", "--json", "--home"])
+        .arg(home)
+        .args(["--cwd"])
+        .arg(repo)
+        .args(["--state-dir"])
+        .arg(state)
+        .args(["--cache-dir"])
+        .arg(rel_cache)
+        .output()?;
+    assert_eq!(
+        offline_repair.status.code(),
+        Some(0),
+        "apply --offline must rebuild missing Codex overlay from verified local store: {}",
+        String::from_utf8_lossy(&offline_repair.stderr)
+    );
+    assert!(
+        home.join(".agents/skills/manual-safe/agents/openai.yaml")
+            .exists()
+    );
+    make_writable_recursive(rel_cache);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_init_import_omits_unhashable_upstream_skill_with_conflict_and_plans_cleanly() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(home.join(".claude"))?;
+
+    let sha = "a".repeat(40);
+    write_file(
+        &home.join(".agents/skills/good-skill/SKILL.md"),
+        "---\nname: good-skill\ndescription: Clean\n---\n",
+    )?;
+    write_file(
+        &home.join(".agents/skills/bad-skill/SKILL.md"),
+        "---\nname: bad-skill\ndescription: Has protected file\n---\n",
+    )?;
+    write_file(
+        &home.join(".agents/skills/bad-skill/.env.example"),
+        "KEY=placeholder\n",
+    )?;
+    write_file(
+        &home.join(".agents/.skill-lock.json"),
+        &format!(
+            r#"{{
+  "skills": {{
+    "good-skill": {{
+      "source": "example/skills",
+      "sourceUrl": "https://github.com/example/skills.git",
+      "commit": "{sha}",
+      "skillPath": "skills/good-skill/SKILL.md"
+    }},
+    "bad-skill": {{
+      "source": "example/skills",
+      "sourceUrl": "https://github.com/example/skills.git",
+      "commit": "{sha}",
+      "skillPath": "skills/bad-skill/SKILL.md"
+    }}
+  }}
+}}"#
+        ),
+    )?;
+
+    let init_human = Command::new(instep_bin())
+        .args(["init", "--import", "--home"])
+        .arg(&home)
+        .args(["--cwd"])
+        .arg(&repo)
+        .output()?;
+    assert_eq!(
+        init_human.status.code(),
+        Some(0),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_human.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&init_human.stdout);
+    assert!(
+        human_stdout.contains("hashed from local copy"),
+        "expected honest local-copy lock wording, got:\n{human_stdout}"
+    );
+    assert!(human_stdout.contains("UNSAFE-PATH"));
+
+    let profile_toml = fs::read_to_string(home.join(".config/instep/profile.toml"))?;
+    let local_toml = fs::read_to_string(home.join(".config/instep/local.toml"))?;
+    let lock_json = fs::read_to_string(home.join(".config/instep/instep.lock"))?;
+    assert!(profile_toml.contains("good-skill"));
+    assert!(!profile_toml.contains("bad-skill"));
+    assert!(!local_toml.contains("bad-skill"));
+    assert!(lock_json.contains("good-skill"));
+    assert!(!lock_json.contains("bad-skill"));
+
+    // Generated profile + lock must immediately plan without crashing on MissingLockEntry.
+    let plan = run_instep_reconcile(&["plan", "--json"], &home, &repo, &state)?;
+    assert!(
+        matches!(plan.status.code(), Some(0 | 1)),
+        "plan failed after init --import: {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
     Ok(())
 }

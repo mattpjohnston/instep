@@ -25,7 +25,7 @@ pub use import::{
     ImportBundle, ImportConflict, ImportConflictKind, ImportError, ImportSummary,
     import_host_setup, import_host_setup_with_config_dir,
 };
-pub use skills::{SkillResolveError, resolve_local_skills};
+pub use skills::{SkillResolveError, resolve_local_skill_spec, resolve_local_skills};
 
 /// Errors returned by read-only discovery.
 #[derive(Debug, Error)]
