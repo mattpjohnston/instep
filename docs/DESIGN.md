@@ -42,7 +42,7 @@ Export commands (`receipt`, `schema`) exit `0` when export succeeds even if the 
 ## Future dashboard direction (M2 and M3)
 
 When the local dashboard (`instep dashboard`, M2) and optional hosted fleet dashboard (M3) ship:
-- Use restrained sans typography for controls and self-hosted Paper Mono (bundled with its licence) for readings, digests, paths, and commands.
+- Preserve the user's terminal font and existing CLI behaviour. For future graphical interfaces, bundle self-hosted Geist Sans (with its OFL licence) for controls and UI typography and self-hosted Paper Mono (bundled with its licence) for readings, digests, paths, and commands rather than relying on local font installation or external CDNs.
 - Lead with one fleet table (`Machine · Last verified · Drift · Startup context`) opening inline evidence beside the selected host without losing focus or selection on refresh.
 - Keep healthy devices quiet, label offline machines stale without fabricating history points, and display remote toggles as `Proposed` until a paired device returns a signed receipt.
 
