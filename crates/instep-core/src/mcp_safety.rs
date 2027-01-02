@@ -1,5 +1,4 @@
-//! Pure, secret-free MCP transport validation helpers shared by discovery,
-//! adoption, manifest editing, and WAL execution.
+//! Pure, secret-free MCP transport validation helpers for read-only discovery and verification.
 
 /// Returns `true` if `name` is a strict POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
 #[must_use]

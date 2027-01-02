@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Inspect and align coding-agent setups across harnesses and machines"
+description = "Read-only verifier for effective coding-agent setups across harnesses and machines"
 
 [[bin]]
 name = "instep"
@@ -18,10 +18,8 @@ anyhow.workspace = true
 clap.workspace = true
 instep-core.workspace = true
 instep-discover.workspace = true
-instep-edit.workspace = true
-instep-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true

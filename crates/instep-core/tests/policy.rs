@@ -37,8 +37,8 @@ fn make_harness(
 fn base_snapshot(host_id: &str, os: &str) -> HostSnapshot {
     let skills = vec![
         SkillEntry {
-            name: "rust-craft".to_owned(),
-            canonical_path: "${HOME}/.agents/skills/rust-craft".to_owned(),
+            name: "sql-guide".to_owned(),
+            canonical_path: "${HOME}/.agents/skills/sql-guide".to_owned(),
             manual_only: false,
             has_codex_manual_policy: false,
             frontmatter_bytes: 200,
@@ -123,12 +123,12 @@ fn diagnose_catches_missing_skills_codex_policy_dedicated_budget_and_unprobed_mc
     assert!(report.findings.iter().any(|f| {
         f.kind == FindingKind::MissingSkill
             && f.harness == Some(HarnessId::Claude)
-            && f.resource == "rust-craft"
+            && f.resource == "sql-guide"
     }));
     assert!(report.findings.iter().any(|f| {
         f.kind == FindingKind::MissingSkillMirror
             && f.harness == Some(HarnessId::Antigravity)
-            && f.resource == "rust-craft"
+            && f.resource == "sql-guide"
     }));
     assert!(report.findings.iter().any(|f| {
         f.kind == FindingKind::MissingCodexManualPolicy
@@ -160,7 +160,7 @@ fn diagnose_catches_missing_skills_codex_policy_dedicated_budget_and_unprobed_mc
 #[test]
 fn explain_handles_shared_dedicated_only_antigravity_mirror_and_exact_matching() {
     let snap = base_snapshot("laptop-a", "macos");
-    let explanation = explain(&snap, "rust-craft", None);
+    let explanation = explain(&snap, "sql-guide", None);
 
     assert!(explanation.found_in_shared);
     let claude = explanation
@@ -189,7 +189,7 @@ fn explain_handles_shared_dedicated_only_antigravity_mirror_and_exact_matching()
         Some(EvidenceGrade::OnDisk)
     );
 
-    let substring = explain(&snap, "craft", None);
+    let substring = explain(&snap, "guide", None);
     assert_eq!(substring.related_findings.len(), 0);
 }
 
@@ -371,14 +371,14 @@ fn unreadable_skills_gap_suppresses_false_missing_and_false_diff_drift() {
         .iter_mut()
         .find(|h| h.harness == HarnessId::Claude)
     {
-        c.dedicated_skills = BTreeSet::from(["rust-craft".to_owned()]);
+        c.dedicated_skills = BTreeSet::from(["sql-guide".to_owned()]);
     }
     if let Some(a) = clean_a
         .harnesses
         .iter_mut()
         .find(|h| h.harness == HarnessId::Antigravity)
     {
-        a.dedicated_skills = BTreeSet::from(["rust-craft".to_owned()]);
+        a.dedicated_skills = BTreeSet::from(["sql-guide".to_owned()]);
         a.dedicated_only_skills.clear();
     }
 
