@@ -312,6 +312,10 @@ pub fn ensure_absolute_path(path: &Path) -> Result<(), EditError> {
 /// Returns `true` if `path` lexically matches a protected credential filename, extension, or dir.
 #[must_use]
 pub fn is_protected_credential_path(path: &Path) -> bool {
+    has_protected_file_name(path) || is_in_protected_dir(path)
+}
+
+fn has_protected_file_name(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let lower = name.to_ascii_lowercase();
         if PROTECTED_FILENAMES.contains(&lower.as_str()) || lower.starts_with(".env") {
@@ -323,6 +327,10 @@ pub fn is_protected_credential_path(path: &Path) -> bool {
     {
         return true;
     }
+    false
+}
+
+fn is_in_protected_dir(path: &Path) -> bool {
     for comp in path.components() {
         if let Component::Normal(seg) = comp
             && let Some(s) = seg.to_str()
@@ -342,26 +350,35 @@ pub fn is_mixed_state_path(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(".claude.json"))
 }
 
-/// Follow `path` one name at a time, as the OS does, and return the first step that `matches`.
-/// Each name counts before its symlink is resolved away.
-fn find_step(path: &Path, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let names_reversed = |path: &Path| -> Vec<OsString> {
+/// Follow `path` one name at a time, as the OS does, and return the first protected step.
+///
+/// Each name counts before its symlink is resolved away. `is_file` applies to the last name of the
+/// path, to each link, and to the last name of each link target. An ordinary folder on the way,
+/// such as `.envs`, counts only against `is_dir`.
+fn find_step(
+    path: &Path,
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let names_reversed = |path: &Path| -> Vec<(OsString, bool)> {
         let names = path.components().filter(|c| *c != Component::CurDir);
-        names.rev().map(|c| c.as_os_str().to_owned()).collect()
+        let names = names.rev().map(|c| c.as_os_str().to_owned());
+        names.enumerate().map(|(i, name)| (name, i == 0)).collect()
     };
     let mut pending = names_reversed(path);
     let mut step = PathBuf::new();
     let mut links = 0;
-    while let Some(name) = pending.pop() {
+    while let Some((name, is_last)) = pending.pop() {
         if name == ".." {
             step.pop();
             continue;
         }
         step.push(name);
-        if matches(&step) {
+        let target = fs::read_link(&step).ok();
+        if is_dir(&step) || ((is_last || target.is_some()) && is_file(&step)) {
             return Some(step);
         }
-        if let Ok(target) = fs::read_link(&step) {
+        if let Some(target) = target {
             links += 1;
             if links > MAX_SYMLINKS {
                 break;
@@ -373,12 +390,18 @@ fn find_step(path: &Path, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     None
 }
 
-fn refuse_if(path: &Path, home: &Path, matches: impl Fn(&Path) -> bool) -> Result<(), EditError> {
-    let hit = find_step(path, &matches).or_else(|| {
-        // On a case-insensitive volume only the canonical path shows the stored name.
-        path.ancestors()
-            .filter_map(|step| fs::canonicalize(step).ok())
-            .find(|real| matches(real))
+fn refuse_if(
+    path: &Path,
+    home: &Path,
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<(), EditError> {
+    let hit = find_step(path, &is_file, &is_dir).or_else(|| {
+        // On a case-insensitive volume only the canonical path shows the stored names.
+        let real = |step: &Path| fs::canonicalize(step).ok();
+        real(path)
+            .filter(|real| is_file(real))
+            .or_else(|| path.ancestors().filter_map(real).find(|real| is_dir(real)))
     });
     match hit {
         Some(hit) => Err(EditError::ProtectedTarget {
@@ -397,7 +420,7 @@ fn refuse_if(path: &Path, home: &Path, matches: impl Fn(&Path) -> bool) -> Resul
 /// Returns [`EditError::ProtectedTarget`] when `path` or any resolved target/ancestor matches a
 /// protected credential store.
 pub fn ensure_not_protected_target(path: &Path, home: &Path) -> Result<(), EditError> {
-    refuse_if(path, home, is_protected_credential_path)
+    refuse_if(path, home, has_protected_file_name, is_in_protected_dir)
 }
 
 /// Refuse non-key-slice operations (symlinks, seed-once, sidecars, removals, TOML/JSONC edits,
@@ -408,7 +431,7 @@ pub fn ensure_not_protected_target(path: &Path, home: &Path) -> Result<(), EditE
 /// Returns [`EditError::ProtectedTarget`] when `path` resolves directly or via symlinks to
 /// `.claude.json`.
 pub fn ensure_not_mixed_state_non_slice(path: &Path, home: &Path) -> Result<(), EditError> {
-    refuse_if(path, home, is_mixed_state_path)
+    refuse_if(path, home, is_mixed_state_path, |_| false)
 }
 
 /// Enforce that a projection source path (for `SeedOnceFile` or `EnsureSymlink`) is absolute and

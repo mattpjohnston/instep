@@ -2662,6 +2662,44 @@ fn cli_out_writes_to_the_path_as_typed() -> TestResult {
 }
 
 #[test]
+#[cfg(unix)]
+fn cli_out_allows_ordinary_folders_named_like_protected_files() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    write_file(&home.join("skill/SKILL.md"), "---\ndescription: A\n---\n")?;
+    fs::create_dir_all(home.join("data"))?;
+    fs::create_dir_all(home.join(".envs"))?;
+    link(Path::new("data"), &home.join(".env.d"))?;
+    link(Path::new(".envs"), &home.join("to-envs"))?;
+    for command in [&["schema"], &["receipt"], LOCK_ARGS] {
+        for (out, code) in [
+            (".environments/dev/docs/out.json", 0),
+            (".envs/py/docs/out.json", 0),
+            (".envs/out.json", 0),
+            (".envs/.env", 2),
+            // A link counts by its own name and by the name that it points at.
+            (".env.d/out.json", 2),
+            ("to-envs/out.json", 2),
+        ] {
+            let output = Command::new(instep_bin())
+                .current_dir(home)
+                .args(command)
+                .arg("--home")
+                .arg(home)
+                .args(["--out", out])
+                .output()?;
+            let case = format!("{command:?} --out {out}");
+            assert_eq!(output.status.code(), Some(code), "{case}");
+            if code == 0 {
+                fs::remove_file(home.join(out))?;
+            }
+        }
+        assert_eq!(fs::read_dir(home.join("data"))?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_schema_out_needs_no_home_directory() -> TestResult {
     let tmp = TempDir::new()?;
     let run = |out: &str| {

@@ -3,6 +3,7 @@
 //! post-apply-verified reversible rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
 #[cfg(unix)]
@@ -1749,9 +1750,19 @@ fn ensure_resolved_parent_repo_confined(
     Ok(())
 }
 
+/// Check the folder that will hold `leaf`. Checking both together keeps the folder a name on the
+/// way, so an ordinary one called `.envs` is allowed.
+fn ensure_safe_parent_dir(dir: &Path, leaf: &OsStr, home: &Path) -> Result<(), EditError> {
+    ensure_absolute_path(dir)?;
+    ensure_not_protected_target(&dir.join(leaf), home)?;
+    ensure_not_mixed_state_non_slice(dir, home)?;
+    ensure_not_reserved_skill_dir(dir, home)
+}
+
 fn expand_dangling_symlink_ancestor(
     ancestor: &Path,
     tail: Vec<std::ffi::OsString>,
+    leaf: &OsStr,
     home: &Path,
 ) -> Result<PathBuf, EditError> {
     let raw_target = fs::read_link(ancestor).map_err(|err| EditError::Io {
@@ -1775,7 +1786,7 @@ fn expand_dangling_symlink_ancestor(
     for seg in tail {
         next.push(seg);
     }
-    ensure_standard_write_target(&next, home)?;
+    ensure_safe_parent_dir(&next, leaf, home)?;
     Ok(next)
 }
 
@@ -1788,9 +1799,10 @@ fn resolve_writable_parent_dir(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let leaf = dst_path.file_name().unwrap_or_default();
 
     for _ in 0..16 {
-        ensure_standard_write_target(&cur, home)?;
+        ensure_safe_parent_dir(&cur, leaf, home)?;
         let Some((ancestor, tail)) = find_deepest_existing_ancestor(&cur) else {
             break;
         };
@@ -1811,7 +1823,7 @@ fn resolve_writable_parent_dir(
                     });
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    cur = expand_dangling_symlink_ancestor(&ancestor, tail, home)?;
+                    cur = expand_dangling_symlink_ancestor(&ancestor, tail, leaf, home)?;
                 }
                 Err(e) => {
                     return Err(EditError::Conflict {
@@ -1849,7 +1861,7 @@ fn resolve_writable_parent_dir(
         });
     }
 
-    ensure_standard_write_target(&cur, home)?;
+    ensure_safe_parent_dir(&cur, leaf, home)?;
     ensure_resolved_parent_repo_confined(dst_path, &cur, repo_scope, home)?;
     Ok(cur)
 }
