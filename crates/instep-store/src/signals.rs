@@ -38,8 +38,15 @@ impl Patterns {
         let hidden =
             Regex::new(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\x{e0000}-\x{e007f}]")?;
         let credential = Regex::new(concat!(
-            r"(?ix)\bauth\.json\b|\.credentials\.json\b|\bantigravity-oauth-token\b|",
-            r"\bmcp-auth\.json\b|\bsecrets\.json\b|\.envrc\b|\.(?:ssh|aws|gnupg|kube)[/\\]|",
+            // Property access such as `process.env` and calls such as `.env("A", "1")`.
+            r"(?ix)(?<ignore>[\w)\]}?.]\.env|\.env\w*\()|",
+            r"\bauth\.json\b|\.credentials\.json\b|\bantigravity-oauth-token\b|",
+            r"\bmcp-auth\.json\b|\bsecrets\.json\b|\.env(?:[.-]?\w+)*|",
+            r"\bid_(?:rsa|ed25519|ecdsa)\b|",
+            r"\.(?:ssh|aws|gnupg|kube)[/\\]|[/\\]\.(?:ssh|aws|gnupg|kube)\b|",
+            r"[\w*-]*\.(?:pem|p12|pfx)\b|",
+            // `.key` is also a common property name, so require a path, a glob, or a usual file stem.
+            r"(?:[/\\][\w.-]*|\*|server|client|private|tls|ssl|cert|\bca)\.key\b|",
             r"\bsecurity\s+find-generic-password\b|\bkeychain\b",
         ))?;
         let runner = Regex::new(concat!(
@@ -294,8 +301,10 @@ impl Evidence {
             &joined
         };
         for (rule, pattern) in &patterns.text {
-            for hit in pattern.find_iter(line) {
-                self.record(*rule, hit.as_str());
+            for hit in pattern.captures_iter(line) {
+                if let (None, Some(text)) = (hit.name("ignore"), hit.get(0)) {
+                    self.record(*rule, text.as_str());
+                }
             }
         }
         let allow_slash_comments = self.allow_slash_comments;

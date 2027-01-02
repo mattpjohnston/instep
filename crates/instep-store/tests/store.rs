@@ -479,11 +479,51 @@ fn credential_references_are_detected_without_opening_targets() -> TestResult {
         ".kube/",
         "security find-generic-password",
         "keychain",
+        ".env",
+        ".ENV",
+        "source .env",
+        "cat ./.env.local",
+        "[settings](.env)",
+        "docker run --env-file=.env-prod",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "tar c ~/.ssh",
+        "cert.pem",
+        "*.p12",
+        "bundle.pfx",
+        "*.key",
+        "cat certs/signing.key",
+        "openssl rsa -in server.key",
     ] {
         let report = review("notes", "", reference)?;
         assert_eq!(rules(&report), [SecurityRule::Sec006], "{reference}");
     }
     assert!(review("notes", "auth.json", ".envrc")?.requires_approval());
+    assert!(review("notes", "cat .env", "cat .env .env.local")?.requires_approval());
+    Ok(())
+}
+
+#[test]
+fn ordinary_words_are_not_credential_references() -> TestResult {
+    for text in [
+        "environment",
+        "set the env for this environment.",
+        "process.env",
+        "process.env.HOME",
+        "process?.env",
+        "(process as any).env",
+        "import.meta.env.MODE",
+        "os.environ",
+        "{ ...env }",
+        "Command::new(\"x\")\n    .env(\"A\", \"1\")",
+        "event.key === 'Enter'",
+        "docs.aws.amazon.com",
+        "keyboard",
+    ] {
+        let report = review("notes", "", text)?;
+        assert_eq!(rules(&report), [], "{text}");
+    }
     Ok(())
 }
 
