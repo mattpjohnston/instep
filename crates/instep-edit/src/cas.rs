@@ -325,7 +325,7 @@ pub fn is_protected_credential_path(path: &Path) -> bool {
     for comp in path.components() {
         if let Component::Normal(seg) = comp
             && let Some(s) = seg.to_str()
-            && PROTECTED_DIR_COMPONENTS.contains(&s)
+            && PROTECTED_DIR_COMPONENTS.contains(&s.to_ascii_lowercase().as_str())
         {
             return true;
         }

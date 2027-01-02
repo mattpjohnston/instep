@@ -705,6 +705,7 @@ fn protected_credential_targets_are_refused_on_all_write_paths() -> TestResult {
         home.join(".aws").join("credentials"),
         home.join(".gnupg").join("trustdb.gpg"),
         home.join(".kube").join("config"),
+        home.join(".KUBE").join("config"),
         home.join("certs").join("server.pem"),
         home.join("certs").join("private.key"),
         home.join("certs").join("bundle.p12"),
