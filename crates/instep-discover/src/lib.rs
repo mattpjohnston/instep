@@ -1,16 +1,11 @@
 #![forbid(unsafe_code)]
 
-pub mod import;
-pub mod mcp_adopt;
-pub mod skills;
 mod t3_json;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use instep_core::{
@@ -22,13 +17,6 @@ use serde::Deserialize;
 use thiserror::Error;
 use toml_edit::DocumentMut;
 
-pub use import::{
-    ImportBundle, ImportConflict, ImportConflictKind, ImportError, ImportSummary,
-    import_host_setup, import_host_setup_with_config_dir,
-};
-pub use mcp_adopt::{AdoptedMcpServer, McpAdoptConflict, McpAdoptReport, discover_adoptable_mcp};
-pub use skills::{SkillResolveError, resolve_local_skill_spec, resolve_local_skills};
-
 /// Errors returned by read-only discovery.
 #[derive(Debug, Error)]
 pub enum DiscoverError {
@@ -36,20 +24,13 @@ pub enum DiscoverError {
     MissingHome(PathBuf),
 }
 
-/// Errors returned while safely reading a manifest file.
+/// Errors returned when validating an explicit CLI input or `--out` export path.
 #[derive(Debug, Error)]
-pub enum ManifestReadError {
-    #[error("manifest file not found: {0}")]
-    NotFound(PathBuf),
-
-    #[error("refused to read manifest {path}: resolves to protected target {resolved}")]
+pub enum PathGuardError {
+    #[error("refused protected credential path {path}: resolves to {resolved}")]
     ProtectedTarget { path: String, resolved: String },
-
-    #[error("refused repo-local manifest {path}: {detail}")]
-    UntrackedRepoLocal { path: String, detail: String },
-
-    #[error("could not read manifest {path}: {message}")]
-    IoError { path: String, message: String },
+    #[error("refused path {path}: exceeded {max_links}-hop symlink traversal limit")]
+    SymlinkLoop { path: String, max_links: usize },
 }
 
 /// Options controlling read-only discovery.
@@ -66,7 +47,10 @@ pub struct DiscoverOptions {
 }
 
 /// Reserved client-owned directories that must never be counted as shared skills.
-pub(crate) const RESERVED_SKILL_DIRS: &[&str] = &["synced", ".system", ".trash", ".staging"];
+const RESERVED_SKILL_DIRS: &[&str] = &["synced", ".system", ".trash", ".staging"];
+
+/// More symlinks than macOS, Linux, or Windows follows in one path.
+const MAX_SYMLINKS: usize = 64;
 
 /// Filenames of protected credential stores that Instep refuses to open, even through symlinks.
 const PROTECTED_FILENAMES: &[&str] = &[
@@ -87,7 +71,7 @@ const PROTECTED_DIR_COMPONENTS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube"];
 /// Protected key/certificate extensions.
 const PROTECTED_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx"];
 
-pub(crate) enum PathSafety {
+enum PathSafety {
     Clean { is_symlink: bool },
     Missing,
     BrokenSymlink,
@@ -95,7 +79,7 @@ pub(crate) enum PathSafety {
     IoError(String),
 }
 
-pub(crate) enum SafeRead {
+enum SafeRead {
     Ok(String),
     Missing,
     Protected { resolved: String },
@@ -233,22 +217,15 @@ pub fn normalize_home_path(path: &Path, home: &Path) -> String {
     }
 }
 
-fn is_mixed_state_manifest_target(path: &Path) -> bool {
+fn is_mixed_state_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case(".claude.json"))
 }
 
-pub(crate) fn check_manifest_mixed_state(
-    path: &Path,
-    home: &Path,
-) -> Result<(), ManifestReadError> {
-    let norm = normalize_home_path(path, home);
-    if is_mixed_state_manifest_target(path) {
-        return Err(ManifestReadError::ProtectedTarget {
-            path: norm.clone(),
-            resolved: norm,
-        });
+fn check_mixed_state_redirect(path: &Path, home: &Path) -> Option<String> {
+    if is_mixed_state_path(path) {
+        return Some(normalize_home_path(path, home));
     }
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -259,46 +236,16 @@ pub(crate) fn check_manifest_mixed_state(
         } else {
             path.parent().map_or(target.clone(), |p| p.join(&target))
         };
-        if is_mixed_state_manifest_target(&raw_target) {
-            return Err(ManifestReadError::ProtectedTarget {
-                path: norm,
-                resolved: normalize_home_path(&raw_target, home),
-            });
+        if is_mixed_state_path(&raw_target) {
+            return Some(normalize_home_path(&raw_target, home));
         }
     }
     if let Ok(canonical) = fs::canonicalize(path)
-        && is_mixed_state_manifest_target(&canonical)
+        && is_mixed_state_path(&canonical)
     {
-        return Err(ManifestReadError::ProtectedTarget {
-            path: norm,
-            resolved: normalize_home_path(&canonical, home),
-        });
+        return Some(normalize_home_path(&canonical, home));
     }
-    Ok(())
-}
-
-/// Read a manifest file strictly read-only, refusing direct or symlinked paths into protected
-/// credential stores or mixed native state files such as `.claude.json`.
-///
-/// # Errors
-///
-/// Returns [`ManifestReadError::NotFound`] if the file does not exist,
-/// [`ManifestReadError::ProtectedTarget`] if the path or symlink target is protected, or
-/// [`ManifestReadError::IoError`] for other filesystem read errors.
-pub fn read_manifest_file(path: &Path, home: &Path) -> Result<String, ManifestReadError> {
-    check_manifest_mixed_state(path, home)?;
-    match safe_read_to_string(path, home) {
-        SafeRead::Ok(text) => Ok(text),
-        SafeRead::Missing => Err(ManifestReadError::NotFound(path.to_path_buf())),
-        SafeRead::Protected { resolved } => Err(ManifestReadError::ProtectedTarget {
-            path: normalize_home_path(path, home),
-            resolved,
-        }),
-        SafeRead::IoError(message) => Err(ManifestReadError::IoError {
-            path: normalize_home_path(path, home),
-            message,
-        }),
-    }
+    None
 }
 
 fn find_git_root(start: &Path) -> Option<PathBuf> {
@@ -316,141 +263,7 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Verify that an auto-discovered repository-local manifest is untracked and gitignored when it
-/// sits inside a Git repository.
-///
-/// # Errors
-///
-/// Returns [`ManifestReadError::UntrackedRepoLocal`] if the file is inside a Git repository and
-/// is tracked or not gitignored, or if Git status cannot be confirmed.
-pub fn verify_repo_local_gitignored(path: &Path, home: &Path) -> Result<(), ManifestReadError> {
-    // Do NOT canonicalize `path` itself before locating `.git`, or a tracked symlink pointing
-    // outside the repository would escape git tracking and gitignore verification.
-    let Some(git_root) = find_git_root(path) else {
-        return Ok(());
-    };
-    let rel = path.strip_prefix(&git_root).unwrap_or(path);
-    let norm = normalize_home_path(path, home);
-
-    let tracked = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&git_root)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(rel)
-        .output();
-    match tracked {
-        Ok(out) if out.status.success() => {
-            return Err(ManifestReadError::UntrackedRepoLocal {
-                path: norm,
-                detail: "file is tracked by git; repo-local manifests must stay gitignored"
-                    .to_owned(),
-            });
-        }
-        Ok(_) => {}
-        Err(err) => {
-            return Err(ManifestReadError::UntrackedRepoLocal {
-                path: norm,
-                detail: format!("could not verify git tracking status: {err}"),
-            });
-        }
-    }
-
-    let ignored = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&git_root)
-        .args(["check-ignore", "-q", "--"])
-        .arg(rel)
-        .output();
-    match ignored {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(_) => Err(ManifestReadError::UntrackedRepoLocal {
-            path: norm,
-            detail: "file is not gitignored; add it to .gitignore or .git/info/exclude".to_owned(),
-        }),
-        Err(err) => Err(ManifestReadError::UntrackedRepoLocal {
-            path: norm,
-            detail: format!("could not verify gitignore status: {err}"),
-        }),
-    }
-}
-
-/// Detect which supported harnesses have an existing, non-protected config directory under `options`.
-///
-/// # Errors
-///
-/// Returns [`DiscoverError::MissingHome`] if `options.home_dir` does not exist.
-pub fn detect_installed_harnesses(
-    options: &DiscoverOptions,
-) -> Result<BTreeSet<HarnessId>, DiscoverError> {
-    if !options.home_dir.is_dir() {
-        return Err(DiscoverError::MissingHome(options.home_dir.clone()));
-    }
-    let mut installed = BTreeSet::new();
-    for harness in HarnessId::ALL {
-        let root = harness_config_dir(options, harness);
-        if matches!(
-            check_path_safety(&root, &options.home_dir),
-            PathSafety::Clean { .. }
-        ) {
-            installed.insert(harness);
-        }
-    }
-    Ok(installed)
-}
-
-/// Detect the Linux distribution slug from `/etc/os-release` when running on Linux.
-#[must_use]
-pub fn detect_linux_distro() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let raw = fs::read_to_string("/etc/os-release").ok()?;
-        for line in raw.lines() {
-            if let Some(val) = line.strip_prefix("ID=") {
-                let cleaned = val.trim().trim_matches('"').trim_matches('\'');
-                if !cleaned.is_empty() {
-                    return Some(cleaned.to_ascii_lowercase());
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-/// Resolve an executable binary name along `path_env` without opening protected credential paths.
-#[must_use]
-pub fn resolve_binary_in_path(name: &str, home: &Path, path_env: Option<&OsStr>) -> Option<String> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-        return None;
-    }
-    let paths = path_env?;
-    for dir in std::env::split_paths(paths) {
-        let candidate = dir.join(name);
-        if !matches!(
-            check_path_safety(&candidate, home),
-            PathSafety::Clean { .. }
-        ) {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(&candidate) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        if meta.permissions().mode() & 0o111 == 0 {
-            continue;
-        }
-        return Some(candidate.to_string_lossy().replace('\\', "/"));
-    }
-    None
-}
-
-fn is_protected_path(path: &Path) -> bool {
+fn has_protected_file_name(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let lower = name.to_ascii_lowercase();
         if PROTECTED_FILENAMES.contains(&lower.as_str()) || lower.starts_with(".env") {
@@ -462,6 +275,10 @@ fn is_protected_path(path: &Path) -> bool {
     {
         return true;
     }
+    false
+}
+
+fn is_in_protected_dir(path: &Path) -> bool {
     for comp in path.components() {
         if let Component::Normal(seg) = comp
             && let Some(s) = seg.to_str()
@@ -473,7 +290,106 @@ fn is_protected_path(path: &Path) -> bool {
     false
 }
 
-pub(crate) fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
+fn is_protected_path(path: &Path) -> bool {
+    has_protected_file_name(path) || is_in_protected_dir(path)
+}
+
+enum StepCheck {
+    Clean,
+    Matched(PathBuf),
+    TooManySymlinks,
+}
+
+/// Follow `path` one name at a time, as the OS does, and return the first protected step.
+///
+/// Each name counts before its symlink is resolved away. `is_file` applies to the last name of the
+/// path, to each link, and to the last name of each link target. An ordinary folder on the way,
+/// such as `.envs`, counts only against `is_dir`.
+fn find_step(
+    path: &Path,
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> StepCheck {
+    let names_reversed = |path: &Path| -> Vec<(OsString, bool)> {
+        let names = path.components().filter(|c| *c != Component::CurDir);
+        let names = names.rev().map(|c| c.as_os_str().to_owned());
+        names.enumerate().map(|(i, name)| (name, i == 0)).collect()
+    };
+    let mut pending = names_reversed(path);
+    let mut step = PathBuf::new();
+    let mut links = 0;
+    while let Some((name, is_last)) = pending.pop() {
+        if name == ".." {
+            step.pop();
+            continue;
+        }
+        step.push(name);
+        let target = fs::read_link(&step).ok();
+        if is_dir(&step) || ((is_last || target.is_some()) && is_file(&step)) {
+            return StepCheck::Matched(step);
+        }
+        if let Some(target) = target {
+            links += 1;
+            if links > MAX_SYMLINKS {
+                return StepCheck::TooManySymlinks;
+            }
+            step.pop();
+            pending.extend(names_reversed(&target));
+        }
+    }
+    StepCheck::Clean
+}
+
+fn refuse_if(
+    path: &Path,
+    home: &Path,
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<(), PathGuardError> {
+    let hit = match find_step(path, &is_file, &is_dir) {
+        StepCheck::Matched(hit) => Some(hit),
+        StepCheck::TooManySymlinks => {
+            return Err(PathGuardError::SymlinkLoop {
+                path: normalize_home_path(path, home),
+                max_links: MAX_SYMLINKS,
+            });
+        }
+        StepCheck::Clean => {
+            // On a case-insensitive volume only the canonical path shows the stored names.
+            let real = |step: &Path| fs::canonicalize(step).ok();
+            real(path)
+                .filter(|real| is_file(real))
+                .or_else(|| path.ancestors().filter_map(real).find(|real| is_dir(real)))
+        }
+    };
+    match hit {
+        Some(hit) => Err(PathGuardError::ProtectedTarget {
+            path: normalize_home_path(path, home),
+            resolved: normalize_home_path(&hit, home),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuse any explicit CLI file path (`diff` input or `--out` export destination) touching a
+/// protected credential store or mixed native state file (`.claude.json`) directly, through a
+/// symlink chain, through a symlinked ancestor, or via an exhausted symlink chain.
+///
+/// # Errors
+///
+/// Returns [`PathGuardError::ProtectedTarget`] when `path` or any resolved step matches a
+/// protected credential store or `.claude.json`, or [`PathGuardError::SymlinkLoop`] when symlink
+/// traversal exceeds [`MAX_SYMLINKS`] hops.
+pub fn ensure_safe_path(path: &Path, home: &Path) -> Result<(), PathGuardError> {
+    refuse_if(
+        path,
+        home,
+        |step| has_protected_file_name(step) || is_mixed_state_path(step),
+        is_in_protected_dir,
+    )
+}
+
+fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
     if is_protected_path(path) {
         return PathSafety::Protected {
             resolved: normalize_home_path(path, home),
@@ -527,10 +443,8 @@ pub(crate) fn check_path_safety(path: &Path, home: &Path) -> PathSafety {
     }
 }
 
-pub(crate) fn safe_read_to_string(path: &Path, home: &Path) -> SafeRead {
-    if let Err(ManifestReadError::ProtectedTarget { resolved, .. }) =
-        check_manifest_mixed_state(path, home)
-    {
+fn safe_read_to_string(path: &Path, home: &Path) -> SafeRead {
+    if let Some(resolved) = check_mixed_state_redirect(path, home) {
         return SafeRead::Protected { resolved };
     }
     match check_path_safety(path, home) {
@@ -646,7 +560,7 @@ fn scan_shared_skills(sink: &mut ScanSink<'_>) -> Vec<SkillEntry> {
     skills
 }
 
-pub(crate) fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     let Some(rest) = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))
@@ -697,7 +611,7 @@ fn parse_yaml_bool(value: &str) -> Option<bool> {
     }
 }
 
-pub(crate) fn frontmatter_disables_model_invocation(fm: &str) -> bool {
+fn frontmatter_disables_model_invocation(fm: &str) -> bool {
     for line in fm.lines() {
         // Top-level YAML key only (zero leading indentation).
         if line.starts_with(' ') || line.starts_with('\t') {
@@ -715,7 +629,7 @@ pub(crate) fn frontmatter_disables_model_invocation(fm: &str) -> bool {
 /// Parses `agents/openai.yaml` checking direct `policy.allow_implicit_invocation == false`
 /// while rejecting nested mappings (such as `policy.other.allow_implicit_invocation`)
 /// and honoring inline YAML comments (such as `policy: # comment`).
-pub(crate) fn codex_yaml_disables_implicit_invocation(content: &str) -> bool {
+fn codex_yaml_disables_implicit_invocation(content: &str) -> bool {
     let mut in_policy_section = false;
     let mut child_indent: Option<usize> = None;
 
@@ -847,21 +761,21 @@ fn mentions_unpinned_runner(content: &str) -> bool {
     })
 }
 
-pub(crate) fn codex_root(options: &DiscoverOptions) -> PathBuf {
+fn codex_root(options: &DiscoverOptions) -> PathBuf {
     options
         .codex_home
         .clone()
         .unwrap_or_else(|| options.home_dir.join(".codex"))
 }
 
-pub(crate) fn pi_root(options: &DiscoverOptions) -> PathBuf {
+fn pi_root(options: &DiscoverOptions) -> PathBuf {
     options
         .pi_agent_dir
         .clone()
         .unwrap_or_else(|| options.home_dir.join(".pi").join("agent"))
 }
 
-pub(crate) fn copilot_root(options: &DiscoverOptions) -> PathBuf {
+fn copilot_root(options: &DiscoverOptions) -> PathBuf {
     options
         .copilot_home
         .clone()
@@ -1341,9 +1255,7 @@ fn check_not_mixed_state_target(
     surface: &str,
     sink: &mut ScanSink<'_>,
 ) -> bool {
-    if let Err(ManifestReadError::ProtectedTarget { resolved, .. }) =
-        check_manifest_mixed_state(path, sink.home)
-    {
+    if let Some(resolved) = check_mixed_state_redirect(path, sink.home) {
         sink.record_protected(Some(harness), surface, path, &resolved);
         return false;
     }
@@ -1934,7 +1846,8 @@ fn detect_t3_provider_skill_discrepancies(
                         shared_names.len()
                     ),
                     next_action: format!(
-                        "run `instep apply` to link missing shared skills into {}",
+                        "run `instep why <skill> --harness {}` to inspect missing shared skill links for {}",
+                        provider.harness,
                         provider.harness.display_name()
                     ),
                 });

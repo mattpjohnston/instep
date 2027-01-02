@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub mod manifest;
 pub mod mcp_safety;
-pub mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -11,26 +9,10 @@ use std::str::FromStr;
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 
-pub use manifest::{
-    AgentModelOverride, AgentSpec, CompatRule, CompatSpec, ExplainedResource, FileRule, HostFacts,
-    InstructionRule, InterpolationVars, LayerExplainReport, LayerKind, LayerProvenance,
-    LoadedLayer, MANIFEST_SCHEMA_V1, ManifestError, ManifestFile, ManifestInput, McpServerSpec,
-    McpSpecTransport, OverlayBlock, Predicate, PredicateLeaf, ProjectionMode, ResolvedAgent,
-    ResolvedCompatFlag, ResolvedFile, ResolvedHandsOff, ResolvedInstruction, ResolvedMcpServer,
-    ResolvedProfile, ResolvedSkillSource, ResourceKind, ShadowedEntry, SkillOrigin,
-    SkillSourceSpec, SkippedEntry, Taint, collect_referenced_bins, expand_tokens,
-    explain_layered_resource, parse_manifest_toml, resolve_layers,
-};
 pub use mcp_safety::{
     extract_dollar_env_ref, extract_opencode_env_ref, is_valid_env_var_name,
     looks_like_inline_secret_value, normalize_env_ref_name, stdio_args_contain_secret_like_value,
     url_has_embedded_credentials,
-};
-pub use plan::{
-    JsoncMcpLayout, LEDGER_SCHEMA_V1, MaterializedSkill, OwnedKind, OwnedPath, OwnershipLedger,
-    PLAN_SCHEMA_V1, PlanOp, PlanPaths, PlanSkip, ProjectionPlan, TX_SCHEMA_V1, build_plan,
-    build_plan_with_skills, compat_ledger_key, is_absolute_plan_path, is_reserved_skill_path,
-    mcp_ledger_key, normalize_plan_path,
 };
 
 /// Schema identifier for portable host receipts.
