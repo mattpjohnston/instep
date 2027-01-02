@@ -530,7 +530,12 @@ fn credential_references_are_compared_by_their_whole_path() -> TestResult {
         ("source .env", "source .env # load the settings"),
         ("source .env", "source '.env'; echo done"),
         ("cat certs/signing.key", "cat 'certs/signing.key' | wc"),
-        ("Never commit auth.json", "**Never commit auth.json.**"),
+        ("cat old/auth.json", "(cat `old/auth.json`), then stop"),
+        ("bash -c 'source .env'", "bash -c 'source .env && npm test'"),
+        (
+            "note: \"Do not ship auth.json files.\"",
+            "note: \"Never ship auth.json files.\"",
+        ),
         ("open the keychain", "open the keychain-item"),
     ] {
         for (old, new) in [(before, after), (after, before)] {
@@ -547,6 +552,30 @@ fn credential_references_are_compared_by_their_whole_path() -> TestResult {
         ("cat old/auth.json", "cat prod/auth.json"),
         ("cat old/signing.key", "cat prod/signing.key"),
         ("ls ~/.ssh/config", "ls ~/.ssh/known_hosts"),
+        ("cat \"old@a.org/.env\"", "cat \"new@a.org/.env\""),
+        ("cat old@a.org/.env", "cat new@a.org/.env"),
+        ("cat old+a/.env", "cat new+a/.env"),
+        ("cat old=a/.env", "cat new=a/.env"),
+        ("cat old,a/.env", "cat new,a/.env"),
+        ("cat \"old app/.env\"", "cat \"new app/.env\""),
+        ("cat \"~/.ssh/old key\"", "cat \"~/.ssh/new key\""),
+        ("cat \"old cert.pem\"", "cat \"new cert.pem\""),
+        ("cat \"source code/.env\"", "cat \"code/.env\""),
+        // Quotes and escapes that hold only part of a path.
+        ("cat old\\ app/.env", "cat new\\ app/.env"),
+        ("cat \"old app\"/.env", "cat \"new app\"/.env"),
+        ("cat old/\".env\"", "cat new/\".env\""),
+        ("cat ${OLD}\"/.env\"", "cat ${NEW}\"/.env\""),
+        ("scp old:\"app/.env\" .", "scp new:\"app/.env\" ."),
+        ("cat \"~/.ssh\"/old", "cat \"~/.ssh\"/new"),
+        (
+            "x \"cat \\\"old app/.env\\\"\"",
+            "x \"cat \\\"new app/.env\\\"\"",
+        ),
+        // Quotes with no matched partner on the line.
+        ("“old app/.env”", "“new app/.env”"),
+        ("a\" + \"old app/.env\"", "a\" + \"new app/.env\""),
+        ("don't cat 'old app/.env'", "don't cat 'new app/.env'"),
         ("cat .env.local", "cat .env .env.local"),
         ("source .env", "source .env\nsource .env"),
     ] {
