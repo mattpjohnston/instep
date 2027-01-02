@@ -2552,6 +2552,216 @@ url = "https://b.example/mcp"
     Ok(())
 }
 
+#[test]
+#[cfg(unix)]
+fn cli_out_refuses_protected_and_mixed_state_targets() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_file(&home.join("skill/SKILL.md"), "---\ndescription: A\n---\n")?;
+    write_file(&home.join(".env"), "CANARY_ENV")?;
+    write_file(&home.join(".claude.json"), "CANARY_STATE")?;
+    write_file(&home.join("dotfiles/env"), "CANARY_DOTFILES_ENV")?;
+    fs::create_dir_all(home.join(".ssh"))?;
+    link(&home.join("dotfiles/env"), &home.join(".env.local"))?;
+    link(&home.join(".env"), &home.join("to-env"))?;
+    link(&home.join(".claude.json"), &home.join("to-state"))?;
+    link(&home.join(".ssh"), &home.join("alias"))?;
+    link(Path::new("alias/new.json"), &home.join("dangling"))?;
+    link(Path::new("dangling"), &home.join("dangling-twice"))?;
+    link(Path::new("alias/sub/new.json"), &home.join("dangling-sub"))?;
+    link(Path::new("export.json"), &home.join("to-export"))?;
+    let before = snapshot_tree(&home)?;
+
+    let run = |command: &[&str], out: &str| {
+        Command::new(instep_bin())
+            .current_dir(&home)
+            .args(command)
+            .args(["--json", "--home"])
+            .arg(&home)
+            .args(["--out", out])
+            .output()
+    };
+    for command in [&["schema"], &["receipt"], LOCK_ARGS] {
+        for out in [
+            ".env",
+            ".claude.json",
+            ".env.local",
+            "to-env",
+            "to-state",
+            ".ssh/new.json",
+            "alias/new.json",
+            "missing/../alias/new.json",
+            "dangling",
+            "dangling-twice",
+            "dangling-sub",
+        ] {
+            let output = run(command, out)?;
+            let case = format!("{command:?} --out {out}");
+            assert_eq!(output.status.code(), Some(2), "{case}");
+            let error: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(
+                json_get_str(&error, "code"),
+                Some("protected_target"),
+                "{case}"
+            );
+            assert_eq!(snapshot_tree(&home)?, before, "{case}");
+        }
+
+        // A dangling symlink to an ordinary path still works.
+        assert_eq!(run(command, "to-export")?.status.code(), Some(0));
+        fs::remove_file(home.join("export.json"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const LOCK_ARGS: &[&str] = &[
+    "lock",
+    "skill",
+    "--name",
+    "a",
+    "--source-url",
+    "https://example.invalid/skills",
+    "--commit",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+];
+
+#[test]
+#[cfg(unix)]
+fn cli_out_refuses_protected_name_at_every_step_of_a_symlink_chain() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    write_file(&home.join("skill/SKILL.md"), "---\ndescription: A\n---\n")?;
+    let lockfile = r#"{"schema":"instep.lock/v1","skills":{}}"#;
+    write_file(&home.join("data/config"), lockfile)?;
+    write_file(&home.join("data/sub/config"), lockfile)?;
+    link(Path::new("data"), &home.join(".ssh"))?;
+    link(Path::new(".ssh"), &home.join("alias"))?;
+    link(Path::new("alias/config"), &home.join("result"))?;
+    link(Path::new("alias/sub/config"), &home.join("result-sub"))?;
+    link(Path::new("result"), &home.join("result-twice"))?;
+    let before = snapshot_tree(home)?;
+
+    for command in [&["schema"], &["receipt"], LOCK_ARGS] {
+        for out in [
+            "alias/config",
+            "alias/sub/config",
+            "result",
+            "result-sub",
+            "result-twice",
+        ] {
+            let output = Command::new(instep_bin())
+                .current_dir(home)
+                .args(command)
+                .args(["--json", "--home"])
+                .arg(home)
+                .args(["--out", out])
+                .output()?;
+            let case = format!("{command:?} --out {out}");
+            assert_eq!(output.status.code(), Some(2), "{case}");
+            let error: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(
+                json_get_str(&error, "code"),
+                Some("protected_target"),
+                "{case}"
+            );
+            assert_eq!(snapshot_tree(home)?, before, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_out_writes_to_the_path_as_typed() -> TestResult {
+    for command in ["schema", "receipt"] {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        write_file(&home.join("output.json"), "ORIGINAL")?;
+        fs::create_dir_all(home.join("tree/sub"))?;
+        link(Path::new("tree/sub"), &home.join("here"))?;
+        let run = |out: &str| {
+            Command::new(instep_bin())
+                .current_dir(home)
+                .args([command, "--home"])
+                .arg(home)
+                .args(["--out", out])
+                .output()
+        };
+
+        // The OS follows `here` before it applies `..`, so this names `tree/output.json`.
+        let through_link = run("here/../missing/../output.json")?;
+        assert_eq!(through_link.status.code(), Some(0), "{command}");
+        assert!(home.join("tree/output.json").is_file(), "{command}");
+
+        let trailing_slash = run("output.json/")?;
+        assert_eq!(trailing_slash.status.code(), Some(2), "{command}");
+        assert_eq!(fs::read_to_string(home.join("output.json"))?, "ORIGINAL");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cli_out_allows_ordinary_folders_named_like_protected_files() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path();
+    write_file(&home.join("skill/SKILL.md"), "---\ndescription: A\n---\n")?;
+    fs::create_dir_all(home.join("data"))?;
+    fs::create_dir_all(home.join(".envs"))?;
+    link(Path::new("data"), &home.join(".env.d"))?;
+    link(Path::new(".envs"), &home.join("to-envs"))?;
+    for command in [&["schema"], &["receipt"], LOCK_ARGS] {
+        for (out, code) in [
+            (".environments/dev/docs/out.json", 0),
+            (".envs/py/docs/out.json", 0),
+            (".envs/out.json", 0),
+            (".envs/.env", 2),
+            // A link counts by its own name and by the name that it points at.
+            (".env.d/out.json", 2),
+            ("to-envs/out.json", 2),
+        ] {
+            let output = Command::new(instep_bin())
+                .current_dir(home)
+                .args(command)
+                .arg("--home")
+                .arg(home)
+                .args(["--out", out])
+                .output()?;
+            let case = format!("{command:?} --out {out}");
+            assert_eq!(output.status.code(), Some(code), "{case}");
+            if code == 0 {
+                fs::remove_file(home.join(out))?;
+            }
+        }
+        assert_eq!(fs::read_dir(home.join("data"))?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_schema_out_needs_no_home_directory() -> TestResult {
+    let tmp = TempDir::new()?;
+    let run = |out: &str| {
+        Command::new(instep_bin())
+            .current_dir(tmp.path())
+            .env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .args(["schema", "--out", out])
+            .output()
+    };
+    assert_eq!(run("ok.json")?.status.code(), Some(0));
+    assert!(tmp.path().join("ok.json").is_file());
+
+    let refused = run(".env")?;
+    assert_eq!(refused.status.code(), Some(2));
+    let message = String::from_utf8(refused.stderr)?;
+    assert!(message.contains("protected credential path"), "{message}");
+    assert!(!message.contains("${HOME}"), "{message}");
+    assert!(!tmp.path().join(".env").exists());
+    Ok(())
+}
+
 #[cfg(unix)]
 fn pin_skill_to_lock(
     home: &Path,

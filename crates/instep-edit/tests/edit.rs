@@ -685,6 +685,32 @@ fn claude_json_cas_detects_concurrent_external_writer_and_preserves_external_wri
 }
 
 #[test]
+fn ordinary_folders_named_like_protected_files_accept_edits_and_rollback() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let src = home.join("source.md");
+    write_file(&src, "# Policy\n")?;
+    fs::create_dir_all(home.join(".envs/py/docs"))?;
+    for dir in [".environments/dev/docs", ".envs/py/docs", ".envs"] {
+        let dst = home.join(dir).join("AGENTS.md");
+        let plan = plan_from_ops(vec![PlanOp::SeedOnceFile {
+            dst: path_to_posix(&dst),
+            src: path_to_posix(&src),
+            harness: None,
+            reason: "ordinary folder".to_owned(),
+        }]);
+        let report = apply_plan(&plan, &state, &home, false, &ApplyHooks::default())?;
+        assert_eq!(fs::read_to_string(&dst)?, "# Policy\n", "{dir}");
+        assert!(filter_noop_ops(&plan, &home)?.ops.is_empty(), "{dir}");
+        let txid = report.txid.ok_or("missing transaction")?;
+        rollback_tx(&state, &txid, &home)?;
+        assert!(!dst.exists(), "{dir}");
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn protected_credential_targets_are_refused_on_all_write_paths() -> TestResult {
     let tmp = TempDir::new()?;

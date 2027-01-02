@@ -397,7 +397,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         Command::Schema { out } => {
             let schema = receipt_v1_json_schema();
             let rendered = format!("{}\n", serde_json::to_string_pretty(&schema)?);
-            write_or_print(out.as_ref(), &rendered, &mut stdout)?;
+            write_or_print(cli, out.as_ref(), &rendered, &mut stdout)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Diff {
@@ -461,7 +461,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             let snapshot = discover_host(&build_options(cli)?)?;
             let receipt = to_receipt(&snapshot, (*redact).into());
             let rendered = format!("{}\n", serde_json::to_string_pretty(&receipt)?);
-            write_or_print(out.as_ref(), &rendered, &mut stdout)?;
+            write_or_print(cli, out.as_ref(), &rendered, &mut stdout)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -851,10 +851,18 @@ fn run_rollback(cli: &Cli, args: &RollbackArgs, stdout: &mut impl Write) -> Resu
     Ok(ExitCode::SUCCESS)
 }
 
+fn ensure_safe_file_path(path: &Path, home: &Path) -> Result<()> {
+    let typed = std::path::absolute(path)?;
+    ensure_not_protected_target(&typed, home)?;
+    ensure_not_mixed_state_non_slice(&typed, home)?;
+    Ok(())
+}
+
 fn ensure_safe_lock_file_path(path: &Path, home: &Path) -> Result<PathBuf> {
+    // `absolutize_path` resolves symlinks away, so check the path as typed first.
+    ensure_safe_file_path(path, home)?;
     let abs = absolutize_path(path)?;
-    ensure_not_protected_target(&abs, home)?;
-    ensure_not_mixed_state_non_slice(&abs, home)?;
+    ensure_safe_file_path(&abs, home)?;
     Ok(abs)
 }
 
@@ -1749,17 +1757,20 @@ fn load_receipt(path: &PathBuf) -> Result<ReceiptV1> {
     Ok(receipt)
 }
 
+fn resolve_home_dir(cli: &Cli) -> Result<PathBuf> {
+    if let Some(path) = &cli.home {
+        return absolutize_path(path);
+    }
+    let raw = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .context("could not determine HOME directory; pass --home <dir>")?;
+    absolutize_path(&raw)
+}
+
 pub(crate) fn build_options(cli: &Cli) -> Result<DiscoverOptions> {
     let custom_home = cli.home.is_some();
-    let home_dir = if let Some(path) = &cli.home {
-        absolutize_path(path)?
-    } else {
-        let raw = env::var_os("HOME")
-            .or_else(|| env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .context("could not determine HOME directory; pass --home <dir>")?;
-        absolutize_path(&raw)?
-    };
+    let home_dir = resolve_home_dir(cli)?;
     let cwd = if let Some(path) = &cli.cwd {
         absolutize_path(path)?
     } else {
@@ -1804,8 +1815,15 @@ fn default_host_id() -> String {
         .to_ascii_lowercase()
 }
 
-fn write_or_print(out: Option<&PathBuf>, content: &str, stdout: &mut impl Write) -> Result<()> {
+fn write_or_print(
+    cli: &Cli,
+    out: Option<&PathBuf>,
+    content: &str,
+    stdout: &mut impl Write,
+) -> Result<()> {
     if let Some(path) = out {
+        // The home directory only shortens the path in an error message, so it may be missing.
+        ensure_safe_file_path(path, &resolve_home_dir(cli).unwrap_or_default())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {

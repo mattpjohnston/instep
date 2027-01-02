@@ -1,6 +1,7 @@
 //! Protected-target guards, path safety checks, and compare-and-swap (CAS)
 //! file locks and fingerprints.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
@@ -36,8 +37,8 @@ const PROTECTED_DIR_COMPONENTS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube"];
 /// Protected key/certificate extensions.
 const PROTECTED_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx"];
 
-/// Maximum symlink hops followed during lexical target inspection.
-const MAX_SYMLINK_HOPS: usize = 16;
+/// More symlinks than macOS, Linux, or Windows follows in one path.
+const MAX_SYMLINKS: usize = 64;
 
 /// Content, inode, and modification-time identity snapshot used for compare-and-swap guards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -311,6 +312,10 @@ pub fn ensure_absolute_path(path: &Path) -> Result<(), EditError> {
 /// Returns `true` if `path` lexically matches a protected credential filename, extension, or dir.
 #[must_use]
 pub fn is_protected_credential_path(path: &Path) -> bool {
+    has_protected_file_name(path) || is_in_protected_dir(path)
+}
+
+fn has_protected_file_name(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         let lower = name.to_ascii_lowercase();
         if PROTECTED_FILENAMES.contains(&lower.as_str()) || lower.starts_with(".env") {
@@ -322,6 +327,10 @@ pub fn is_protected_credential_path(path: &Path) -> bool {
     {
         return true;
     }
+    false
+}
+
+fn is_in_protected_dir(path: &Path) -> bool {
     for comp in path.components() {
         if let Component::Normal(seg) = comp
             && let Some(s) = seg.to_str()
@@ -341,35 +350,66 @@ pub fn is_mixed_state_path(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(".claude.json"))
 }
 
-fn resolve_raw_symlink_target(link_path: &Path, target: PathBuf) -> PathBuf {
-    if target.is_absolute() {
-        target
-    } else {
-        link_path
-            .parent()
-            .map_or(target.clone(), |parent| parent.join(&target))
-    }
-}
-
-fn check_symlink_chain(start: &Path, predicate: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let mut current = start.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        let Ok(meta) = fs::symlink_metadata(&current) else {
-            break;
-        };
-        if !meta.file_type().is_symlink() {
-            break;
+/// Follow `path` one name at a time, as the OS does, and return the first protected step.
+///
+/// Each name counts before its symlink is resolved away. `is_file` applies to the last name of the
+/// path, to each link, and to the last name of each link target. An ordinary folder on the way,
+/// such as `.envs`, counts only against `is_dir`.
+fn find_step(
+    path: &Path,
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let names_reversed = |path: &Path| -> Vec<(OsString, bool)> {
+        let names = path.components().filter(|c| *c != Component::CurDir);
+        let names = names.rev().map(|c| c.as_os_str().to_owned());
+        names.enumerate().map(|(i, name)| (name, i == 0)).collect()
+    };
+    let mut pending = names_reversed(path);
+    let mut step = PathBuf::new();
+    let mut links = 0;
+    while let Some((name, is_last)) = pending.pop() {
+        if name == ".." {
+            step.pop();
+            continue;
         }
-        let Ok(target) = fs::read_link(&current) else {
-            break;
-        };
-        let next = resolve_raw_symlink_target(&current, target);
-        if predicate(&next) {
-            return Some(next);
+        step.push(name);
+        let target = fs::read_link(&step).ok();
+        if is_dir(&step) || ((is_last || target.is_some()) && is_file(&step)) {
+            return Some(step);
         }
-        current = next;
+        if let Some(target) = target {
+            links += 1;
+            if links > MAX_SYMLINKS {
+                break;
+            }
+            step.pop();
+            pending.extend(names_reversed(&target));
+        }
     }
     None
+}
+
+fn refuse_if(
+    path: &Path,
+    home: &Path,
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<(), EditError> {
+    let hit = find_step(path, &is_file, &is_dir).or_else(|| {
+        // On a case-insensitive volume only the canonical path shows the stored names.
+        let real = |step: &Path| fs::canonicalize(step).ok();
+        real(path)
+            .filter(|real| is_file(real))
+            .or_else(|| path.ancestors().filter_map(real).find(|real| is_dir(real)))
+    });
+    match hit {
+        Some(hit) => Err(EditError::ProtectedTarget {
+            path: normalize_home_path(path, home),
+            resolved: normalize_home_path(&hit, home),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Refuse any write or read touching a protected credential path directly, through a symlink
@@ -380,59 +420,7 @@ fn check_symlink_chain(start: &Path, predicate: impl Fn(&Path) -> bool) -> Optio
 /// Returns [`EditError::ProtectedTarget`] when `path` or any resolved target/ancestor matches a
 /// protected credential store.
 pub fn ensure_not_protected_target(path: &Path, home: &Path) -> Result<(), EditError> {
-    let norm = normalize_home_path(path, home);
-    if is_protected_credential_path(path) {
-        return Err(EditError::ProtectedTarget {
-            path: norm.clone(),
-            resolved: norm,
-        });
-    }
-
-    // Check existing ancestors in case a parent directory is a symlink into ~/.ssh, ~/.aws, etc.
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        if is_protected_credential_path(ancestor) {
-            return Err(EditError::ProtectedTarget {
-                path: norm,
-                resolved: normalize_home_path(ancestor, home),
-            });
-        }
-        if let Some(hit) = check_symlink_chain(ancestor, is_protected_credential_path) {
-            return Err(EditError::ProtectedTarget {
-                path: norm,
-                resolved: normalize_home_path(&hit, home),
-            });
-        }
-        if let Ok(canon) = fs::canonicalize(ancestor) {
-            if is_protected_credential_path(&canon) {
-                return Err(EditError::ProtectedTarget {
-                    path: norm,
-                    resolved: normalize_home_path(&canon, home),
-                });
-            }
-            break;
-        }
-    }
-
-    if let Some(hit) = check_symlink_chain(path, is_protected_credential_path) {
-        return Err(EditError::ProtectedTarget {
-            path: norm,
-            resolved: normalize_home_path(&hit, home),
-        });
-    }
-
-    if let Ok(canon) = fs::canonicalize(path)
-        && is_protected_credential_path(&canon)
-    {
-        return Err(EditError::ProtectedTarget {
-            path: norm,
-            resolved: normalize_home_path(&canon, home),
-        });
-    }
-
-    Ok(())
+    refuse_if(path, home, has_protected_file_name, is_in_protected_dir)
 }
 
 /// Refuse non-key-slice operations (symlinks, seed-once, sidecars, removals, TOML/JSONC edits,
@@ -443,28 +431,7 @@ pub fn ensure_not_protected_target(path: &Path, home: &Path) -> Result<(), EditE
 /// Returns [`EditError::ProtectedTarget`] when `path` resolves directly or via symlinks to
 /// `.claude.json`.
 pub fn ensure_not_mixed_state_non_slice(path: &Path, home: &Path) -> Result<(), EditError> {
-    let norm = normalize_home_path(path, home);
-    if is_mixed_state_path(path) {
-        return Err(EditError::ProtectedTarget {
-            path: norm.clone(),
-            resolved: norm,
-        });
-    }
-    if let Some(hit) = check_symlink_chain(path, is_mixed_state_path) {
-        return Err(EditError::ProtectedTarget {
-            path: norm,
-            resolved: normalize_home_path(&hit, home),
-        });
-    }
-    if let Ok(canon) = fs::canonicalize(path)
-        && is_mixed_state_path(&canon)
-    {
-        return Err(EditError::ProtectedTarget {
-            path: norm,
-            resolved: normalize_home_path(&canon, home),
-        });
-    }
-    Ok(())
+    refuse_if(path, home, is_mixed_state_path, |_| false)
 }
 
 /// Enforce that a projection source path (for `SeedOnceFile` or `EnsureSymlink`) is absolute and
