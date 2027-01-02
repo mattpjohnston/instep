@@ -478,6 +478,46 @@ fn protected_target_symlinks_covering_envrc_dirs_and_project_files_are_refused()
 
 #[test]
 #[cfg(unix)]
+fn cli_scan_refuses_skill_linked_into_protected_dir_in_any_case() -> TestResult {
+    for dir in [".KUBE", ".Ssh", ".AWS", ".GnuPG"] {
+        let tmp = TempDir::new()?;
+        let home = tmp.path();
+        write_file(
+            &home.join(dir).join("config"),
+            "---\nname: leak\ndescription: CANARY\n---\n",
+        )?;
+        link(
+            &Path::new("../../..").join(dir).join("config"),
+            &home.join(".agents/skills/leak/SKILL.md"),
+        )?;
+
+        let scan = Command::new(instep_bin())
+            .args(["scan", "--json", "--home"])
+            .arg(home)
+            .arg("--cwd")
+            .arg(home)
+            .output()?;
+        let report: ScanReport = serde_json::from_slice(&scan.stdout)?;
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::ProtectedPathRedirect),
+            "{dir}"
+        );
+        assert!(
+            report
+                .gaps
+                .iter()
+                .any(|g| g.reason == GapReason::ProtectedTarget),
+            "{dir}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn public_receipt_redacts_gap_surfaces_and_matches_peer_receipt_from_same_host() -> TestResult {
     let tmp = TempDir::new()?;
     let home = tmp.path();
