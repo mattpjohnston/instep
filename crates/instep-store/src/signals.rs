@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::SecurityRule;
 
 pub(super) struct Patterns {
-    text: [(SecurityRule, Regex); 3],
+    text: [(SecurityRule, Regex); 7],
     hidden: Regex,
     mcp: Regex,
     command: Regex,
@@ -38,16 +38,44 @@ impl Patterns {
         let hidden =
             Regex::new(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\x{e0000}-\x{e007f}]")?;
         let credential = Regex::new(concat!(
-            // Property access such as `process.env` and calls such as `.env("A", "1")`.
-            r"(?ix)(?<ignore>[\w)\]}?.]\.env|\.env\w*\()|",
-            r"\bauth\.json\b|\.credentials\.json\b|\bantigravity-oauth-token\b|",
-            r"\bmcp-auth\.json\b|\bsecrets\.json\b|\.env(?:[.-]?\w+)*|",
-            r"\bid_(?:rsa|ed25519|ecdsa)\b|",
-            r"\.(?:ssh|aws|gnupg|kube)[/\\]|[/\\]\.(?:ssh|aws|gnupg|kube)\b|",
-            r"[\w*-]*\.(?:pem|p12|pfx)\b|",
-            // `.key` is also a common property name, so require a path, a glob, or a usual file stem.
-            r"(?:[/\\][\w.-]*|\*|server|client|private|tls|ssl|cert|\bca)\.key\b|",
+            r"(?ix)\bauth\.json\b|\.credentials\.json\b|\bantigravity-oauth-token\b|",
+            r"\bmcp-auth\.json\b|\bsecrets\.json\b|\.envrc\b|\.(?:ssh|aws|gnupg|kube)[/\\]|",
+            r"/\.(?:ssh|aws|gnupg|kube)\b|\bid_(?:rsa|ed25519|ecdsa)\b|",
+            r"[\w*-]*\.(?:pem|p12|pfx)\b|(?:/[\w.-]*|\*)\.key\b|",
             r"\bsecurity\s+find-generic-password\b|\bkeychain\b",
+        ))?;
+        // `.env` and `server.key` are also properties, filters, and selectors, so the next four
+        // patterns count them only where the text uses them as a file.
+        let name = r"\.env(?:[.-]?\w+)*";
+        // `.env/` is a directory, usually a Python virtual environment.
+        let env = format!(r"{name}\.?(?:$|[^\w/.-])");
+        let file = format!(r"(?:{env}|(?:server|client|private|tls|ssl|cert|ca)\.key\b)");
+        // An argument of a command, with no pipe, redirect, or template before it. In the second
+        // group a quoted name is usually a search pattern or an exclusion, so it does not count.
+        let start = r#"(?:^|[\s;|&("'`/])"#;
+        let arguments = r"(?:\$\{\w+\}|[^|;&<>(){}])*";
+        let command = Regex::new(&format!(
+            r#"(?ix) {start} (?:
+                (?: source|cat|bat|head|tail|less|xxd|base64|strings|cp|mv|scp
+                  | curl|wget|openssl|gpg|dotenv|get-content|read|load|copy
+                ) (?: [\s"'] {arguments} )? [\s"'`=@:] {file}
+              | (?: grep|rg|sed|awk|rsync|tar|zip ) \s {arguments} \s {file}
+            )"#,
+        ))?;
+        // A quoted argument of a call such as `readFileSync`, `load_dotenv`, or `Path`.
+        let call = Regex::new(&format!(
+            r#"(?ix) (?: \b(?:file|path) | (?:copy|dotenv|load|open|read)[\w.'")]* )
+                \( [^;]* ["'`] {file}"#,
+        ))?;
+        // A path or a redirect. `> .env` must end the command, because `.card > .envelope {` is a
+        // CSS selector.
+        let path = Regex::new(&format!(
+            r#"(?ix) (?: (?:^|[^/])/ | <\s* | >>\s* ) {env}
+              | \s>\s* {name} \s* (?: $ | [;&|)"'`] )"#,
+        ))?;
+        // `. .env` in a shell, or an `env_file` setting or option.
+        let setting = Regex::new(&format!(
+            r#"(?ix) {start} \.\s+ {env} | env[-_]?file ["']? [\s:=]+ ["'`]? {env}"#,
         ))?;
         let runner = Regex::new(concat!(
             r"(?ix)\b(?:npx|pnpm\s+dlx|bunx)\s+[^|;\n&]*?@latest\b|",
@@ -57,6 +85,10 @@ impl Patterns {
             text: [
                 (SecurityRule::Sec003, pipe),
                 (SecurityRule::Sec006, credential),
+                (SecurityRule::Sec006, command),
+                (SecurityRule::Sec006, call),
+                (SecurityRule::Sec006, path),
+                (SecurityRule::Sec006, setting),
                 (SecurityRule::Sec009, runner),
             ],
             hidden,
@@ -301,10 +333,8 @@ impl Evidence {
             &joined
         };
         for (rule, pattern) in &patterns.text {
-            for hit in pattern.captures_iter(line) {
-                if let (None, Some(text)) = (hit.name("ignore"), hit.get(0)) {
-                    self.record(*rule, text.as_str());
-                }
+            for hit in pattern.find_iter(line) {
+                self.record(*rule, hit.as_str());
             }
         }
         let allow_slash_comments = self.allow_slash_comments;
