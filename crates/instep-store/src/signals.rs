@@ -4,13 +4,17 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Match, Regex};
 use sha2::{Digest, Sha256};
 
 use crate::SecurityRule;
 
 pub(super) struct Patterns {
-    text: [(SecurityRule, Regex); 7],
+    text: [(SecurityRule, Regex); 3],
+    credential: Regex,
+    uses: [Regex; 4],
+    file: Regex,
+    word: Regex,
     hidden: Regex,
     mcp: Regex,
     command: Regex,
@@ -37,12 +41,12 @@ impl Patterns {
         ))?;
         let hidden =
             Regex::new(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\x{e0000}-\x{e007f}]")?;
+        let keychain = Regex::new(r"(?i)\bsecurity\s+find-generic-password\b|\bkeychain\b")?;
         let credential = Regex::new(concat!(
             r"(?ix)\bauth\.json\b|\.credentials\.json\b|\bantigravity-oauth-token\b|",
             r"\bmcp-auth\.json\b|\bsecrets\.json\b|\.envrc\b|\.(?:ssh|aws|gnupg|kube)[/\\]|",
             r"/\.(?:ssh|aws|gnupg|kube)\b|\bid_(?:rsa|ed25519|ecdsa)\b|",
-            r"[\w*-]*\.(?:pem|p12|pfx)\b|(?:/[\w.-]*|\*)\.key\b|",
-            r"\bsecurity\s+find-generic-password\b|\bkeychain\b",
+            r"[\w*-]*\.(?:pem|p12|pfx)\b|(?:/[\w.-]*|\*)\.key\b",
         ))?;
         // `.env` and `server.key` are also properties, filters, and selectors, so the next four
         // patterns count them only where the text uses them as a file.
@@ -77,6 +81,9 @@ impl Patterns {
         let setting = Regex::new(&format!(
             r#"(?ix) {start} \.\s+ {env} | env[-_]?file ["']? [\s:=]+ ["'`]? {env}"#,
         ))?;
+        let file = Regex::new(&format!(r"(?ix) (?:^|/) {file}"))?;
+        // A path as written, with any `${DIR}`, `{dir}/`, or `/@scope` in it.
+        let word = Regex::new(r#"(?:\$\{[^{}\s"'`]*\}|\{\w*\}/|/@|[\w.~/*$%-])+"#)?;
         let runner = Regex::new(concat!(
             r"(?ix)\b(?:npx|pnpm\s+dlx|bunx)\s+[^|;\n&]*?@latest\b|",
             r"\b(?:[\w-]+\.)*(?:ngrok(?:-free)?(?:\.\w+)?|trycloudflare\.com|serveo\.net|localtunnel\.me)\b",
@@ -84,13 +91,13 @@ impl Patterns {
         Ok(Self {
             text: [
                 (SecurityRule::Sec003, pipe),
-                (SecurityRule::Sec006, credential),
-                (SecurityRule::Sec006, command),
-                (SecurityRule::Sec006, call),
-                (SecurityRule::Sec006, path),
-                (SecurityRule::Sec006, setting),
+                (SecurityRule::Sec006, keychain),
                 (SecurityRule::Sec009, runner),
             ],
+            credential,
+            uses: [command, call, path, setting],
+            file,
+            word,
             hidden,
             mcp: Regex::new(r#"(?i)\b(?:mcp_?servers|hooks)\b["']?\s*[:=.\]]"#)?,
             tokens_jsonc: Regex::new(r#""(?:\\.|[^"\\])*"|(?:^|[^:])//.*|[{}]"#)?,
@@ -100,6 +107,37 @@ impl Patterns {
             )?,
             args_key: Regex::new(r#"(?i)\bargs\b["']?\s*[:=]\s*"#)?,
         })
+    }
+
+    /// The whole path of each credential file that `line` refers to, without the text around it.
+    fn credential_paths<'a>(&self, line: &'a str) -> impl Iterator<Item = &'a str> {
+        let named = self.words(&self.credential, line);
+        let used = self.uses.iter().flat_map(|usage| self.words(usage, line));
+        let used = used.filter(|word| self.file.is_match(word.as_str()));
+        // Patterns overlap, so the position keeps one path from counting twice.
+        let paths: BTreeMap<_, _> = named
+            .into_iter()
+            .chain(used)
+            .map(|w| (w.start(), w))
+            .collect();
+        // Outer stars are Markdown emphasis or a glob, and a final dot ends a sentence.
+        paths.into_values().map(|word| {
+            let path = word.as_str().trim_start_matches('*');
+            path.trim_end_matches(['*', '.'])
+        })
+    }
+
+    /// The words of `line` that a hit of `pattern` touches.
+    fn words<'a>(&self, pattern: &Regex, line: &'a str) -> Vec<Match<'a>> {
+        let mut words = self.word.find_iter(line).peekable();
+        let mut touched = Vec::new();
+        for hit in pattern.find_iter(line) {
+            while words.next_if(|word| word.end() <= hit.start()).is_some() {}
+            while let Some(word) = words.next_if(|word| word.start() < hit.end()) {
+                touched.push(word);
+            }
+        }
+        touched
     }
 }
 
@@ -336,6 +374,9 @@ impl Evidence {
             for hit in pattern.find_iter(line) {
                 self.record(*rule, hit.as_str());
             }
+        }
+        for path in patterns.credential_paths(line) {
+            self.record(SecurityRule::Sec006, path);
         }
         let allow_slash_comments = self.allow_slash_comments;
         if let Some(section) = self.mcp.section(patterns, line, allow_slash_comments) {

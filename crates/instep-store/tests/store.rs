@@ -524,6 +524,39 @@ fn credential_references_are_detected_without_opening_targets() -> TestResult {
 }
 
 #[test]
+fn credential_references_are_compared_by_their_whole_path() -> TestResult {
+    for (before, after) in [
+        ("source .envrc", "  source .envrc"),
+        ("source .env", "source .env # load the settings"),
+        ("source .env", "source '.env'; echo done"),
+        ("cat certs/signing.key", "cat 'certs/signing.key' | wc"),
+        ("Never commit auth.json", "**Never commit auth.json.**"),
+        ("open the keychain", "open the keychain-item"),
+    ] {
+        for (old, new) in [(before, after), (after, before)] {
+            let report = review("notes", old, new)?;
+            assert_eq!(rules(&report), [], "{old} -> {new}");
+        }
+    }
+    for (old, new) in [
+        ("cat old/.env", "cat prod/.env"),
+        ("cat ${OLD}/.env", "cat ${NEW}/.env"),
+        ("cat {old}/.env", "cat {new}/.env"),
+        ("cat @old/app/.env", "cat @old/web/.env"),
+        ("cat pkg/@old/.env", "cat pkg/@new/.env"),
+        ("cat old/auth.json", "cat prod/auth.json"),
+        ("cat old/signing.key", "cat prod/signing.key"),
+        ("ls ~/.ssh/config", "ls ~/.ssh/known_hosts"),
+        ("cat .env.local", "cat .env .env.local"),
+        ("source .env", "source .env\nsource .env"),
+    ] {
+        let report = review("notes", old, new)?;
+        assert_eq!(rules(&report), [SecurityRule::Sec006], "{old} -> {new}");
+    }
+    Ok(())
+}
+
+#[test]
 fn ordinary_code_is_not_a_credential_reference() -> TestResult {
     for text in [
         "Learn about the environment.",
