@@ -217,9 +217,12 @@ pub fn discover_host(options: &DiscoverOptions) -> Result<HostSnapshot, Discover
 }
 
 /// Normalize a path by replacing the host home prefix with `${HOME}` and using `/` separators.
+/// An empty `home` means that the home directory is unknown.
 #[must_use]
 pub fn normalize_home_path(path: &Path, home: &Path) -> String {
-    if let Ok(rel) = path.strip_prefix(home) {
+    if !home.as_os_str().is_empty()
+        && let Ok(rel) = path.strip_prefix(home)
+    {
         if rel.as_os_str().is_empty() {
             "${HOME}".to_owned()
         } else {

@@ -851,13 +851,18 @@ fn run_rollback(cli: &Cli, args: &RollbackArgs, stdout: &mut impl Write) -> Resu
     Ok(ExitCode::SUCCESS)
 }
 
-fn ensure_safe_file_path(path: &Path, home: &Path) -> Result<PathBuf> {
+fn ensure_safe_file_path(path: &Path, home: &Path) -> Result<()> {
+    let typed = std::path::absolute(path)?;
+    ensure_not_protected_target(&typed, home)?;
+    ensure_not_mixed_state_non_slice(&typed, home)?;
+    Ok(())
+}
+
+fn ensure_safe_lock_file_path(path: &Path, home: &Path) -> Result<PathBuf> {
+    // `absolutize_path` resolves symlinks away, so check the path as typed first.
+    ensure_safe_file_path(path, home)?;
     let abs = absolutize_path(path)?;
-    // `absolutize_path` follows symlinks, so check the name the caller gave as well.
-    for candidate in [&std::path::absolute(path)?, &abs] {
-        ensure_not_protected_target(candidate, home)?;
-        ensure_not_mixed_state_non_slice(candidate, home)?;
-    }
+    ensure_safe_file_path(&abs, home)?;
     Ok(abs)
 }
 
@@ -871,7 +876,7 @@ fn run_lock_verify(
     if args.out.is_some() {
         bail!("--verify and --out cannot be combined");
     }
-    let abs_lock = ensure_safe_file_path(verify_path, home)?;
+    let abs_lock = ensure_safe_lock_file_path(verify_path, home)?;
     let raw = fs::read_to_string(&abs_lock)?;
     let lock = parse_lock(&raw)?;
     let Some(expected) = lock.skills.get(&args.name) else {
@@ -1038,7 +1043,7 @@ fn run_lock(cli: &Cli, args: &LockArgs, stdout: &mut impl Write) -> Result<ExitC
     validate_commit_sha(commit)?;
 
     let abs_out = if let Some(out_path) = &args.out {
-        let abs = ensure_safe_file_path(out_path, &options.home_dir)?;
+        let abs = ensure_safe_lock_file_path(out_path, &options.home_dir)?;
         ensure_out_outside_skill_dir(&abs, &args.skill_dir)?;
         Some(abs)
     } else {
@@ -1752,17 +1757,20 @@ fn load_receipt(path: &PathBuf) -> Result<ReceiptV1> {
     Ok(receipt)
 }
 
+fn resolve_home_dir(cli: &Cli) -> Result<PathBuf> {
+    if let Some(path) = &cli.home {
+        return absolutize_path(path);
+    }
+    let raw = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .context("could not determine HOME directory; pass --home <dir>")?;
+    absolutize_path(&raw)
+}
+
 pub(crate) fn build_options(cli: &Cli) -> Result<DiscoverOptions> {
     let custom_home = cli.home.is_some();
-    let home_dir = if let Some(path) = &cli.home {
-        absolutize_path(path)?
-    } else {
-        let raw = env::var_os("HOME")
-            .or_else(|| env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .context("could not determine HOME directory; pass --home <dir>")?;
-        absolutize_path(&raw)?
-    };
+    let home_dir = resolve_home_dir(cli)?;
     let cwd = if let Some(path) = &cli.cwd {
         absolutize_path(path)?
     } else {
@@ -1814,14 +1822,15 @@ fn write_or_print(
     stdout: &mut impl Write,
 ) -> Result<()> {
     if let Some(path) = out {
-        let path = ensure_safe_file_path(path, &build_options(cli)?.home_dir)?;
+        // The home directory only shortens the path in an error message, so it may be missing.
+        ensure_safe_file_path(path, &resolve_home_dir(cli).unwrap_or_default())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
-        fs::write(&path, content).with_context(|| format!("failed to write {}", path.display()))?;
+        fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
     } else {
         stdout.write_all(content.as_bytes())?;
     }
