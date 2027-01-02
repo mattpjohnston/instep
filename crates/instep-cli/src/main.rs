@@ -397,7 +397,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         Command::Schema { out } => {
             let schema = receipt_v1_json_schema();
             let rendered = format!("{}\n", serde_json::to_string_pretty(&schema)?);
-            write_or_print(out.as_ref(), &rendered, &mut stdout)?;
+            write_or_print(cli, out.as_ref(), &rendered, &mut stdout)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Diff {
@@ -461,7 +461,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             let snapshot = discover_host(&build_options(cli)?)?;
             let receipt = to_receipt(&snapshot, (*redact).into());
             let rendered = format!("{}\n", serde_json::to_string_pretty(&receipt)?);
-            write_or_print(out.as_ref(), &rendered, &mut stdout)?;
+            write_or_print(cli, out.as_ref(), &rendered, &mut stdout)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -851,10 +851,13 @@ fn run_rollback(cli: &Cli, args: &RollbackArgs, stdout: &mut impl Write) -> Resu
     Ok(ExitCode::SUCCESS)
 }
 
-fn ensure_safe_lock_file_path(path: &Path, home: &Path) -> Result<PathBuf> {
+fn ensure_safe_file_path(path: &Path, home: &Path) -> Result<PathBuf> {
     let abs = absolutize_path(path)?;
-    ensure_not_protected_target(&abs, home)?;
-    ensure_not_mixed_state_non_slice(&abs, home)?;
+    // `absolutize_path` follows symlinks, so check the name the caller gave as well.
+    for candidate in [&std::path::absolute(path)?, &abs] {
+        ensure_not_protected_target(candidate, home)?;
+        ensure_not_mixed_state_non_slice(candidate, home)?;
+    }
     Ok(abs)
 }
 
@@ -868,7 +871,7 @@ fn run_lock_verify(
     if args.out.is_some() {
         bail!("--verify and --out cannot be combined");
     }
-    let abs_lock = ensure_safe_lock_file_path(verify_path, home)?;
+    let abs_lock = ensure_safe_file_path(verify_path, home)?;
     let raw = fs::read_to_string(&abs_lock)?;
     let lock = parse_lock(&raw)?;
     let Some(expected) = lock.skills.get(&args.name) else {
@@ -1035,7 +1038,7 @@ fn run_lock(cli: &Cli, args: &LockArgs, stdout: &mut impl Write) -> Result<ExitC
     validate_commit_sha(commit)?;
 
     let abs_out = if let Some(out_path) = &args.out {
-        let abs = ensure_safe_lock_file_path(out_path, &options.home_dir)?;
+        let abs = ensure_safe_file_path(out_path, &options.home_dir)?;
         ensure_out_outside_skill_dir(&abs, &args.skill_dir)?;
         Some(abs)
     } else {
@@ -1804,15 +1807,21 @@ fn default_host_id() -> String {
         .to_ascii_lowercase()
 }
 
-fn write_or_print(out: Option<&PathBuf>, content: &str, stdout: &mut impl Write) -> Result<()> {
+fn write_or_print(
+    cli: &Cli,
+    out: Option<&PathBuf>,
+    content: &str,
+    stdout: &mut impl Write,
+) -> Result<()> {
     if let Some(path) = out {
+        let path = ensure_safe_file_path(path, &build_options(cli)?.home_dir)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
-        fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
+        fs::write(&path, content).with_context(|| format!("failed to write {}", path.display()))?;
     } else {
         stdout.write_all(content.as_bytes())?;
     }

@@ -367,6 +367,16 @@ fn check_symlink_chain(start: &Path, predicate: impl Fn(&Path) -> bool) -> Optio
         if predicate(&next) {
             return Some(next);
         }
+        // A dangling link cannot be canonicalized, but writing through it still creates a file in
+        // the directory it names.
+        if let Some(dir) = next
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| fs::canonicalize(dir).ok())
+            && predicate(&dir)
+        {
+            return Some(dir);
+        }
         current = next;
     }
     None

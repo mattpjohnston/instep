@@ -2512,6 +2512,78 @@ url = "https://b.example/mcp"
     Ok(())
 }
 
+#[test]
+#[cfg(unix)]
+fn cli_out_refuses_protected_and_mixed_state_targets() -> TestResult {
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    write_file(&home.join("skill/SKILL.md"), "---\ndescription: A\n---\n")?;
+    write_file(&home.join(".env"), "CANARY_ENV")?;
+    write_file(&home.join(".claude.json"), "CANARY_STATE")?;
+    write_file(&home.join("dotfiles/env"), "CANARY_DOTFILES_ENV")?;
+    fs::create_dir_all(home.join(".ssh"))?;
+    link(&home.join("dotfiles/env"), &home.join(".env.local"))?;
+    link(&home.join(".env"), &home.join("to-env"))?;
+    link(&home.join(".claude.json"), &home.join("to-state"))?;
+    link(&home.join(".ssh"), &home.join("alias"))?;
+    link(Path::new("alias/new.json"), &home.join("dangling"))?;
+    link(Path::new("dangling"), &home.join("dangling-twice"))?;
+    link(Path::new("alias/sub/new.json"), &home.join("dangling-sub"))?;
+    link(Path::new("export.json"), &home.join("to-export"))?;
+    let before = snapshot_tree(&home)?;
+
+    let lock: &[&str] = &[
+        "lock",
+        "skill",
+        "--name",
+        "a",
+        "--source-url",
+        "https://example.invalid/skills",
+        "--commit",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ];
+    let run = |command: &[&str], out: &str| {
+        Command::new(instep_bin())
+            .current_dir(&home)
+            .args(command)
+            .args(["--json", "--home"])
+            .arg(&home)
+            .args(["--out", out])
+            .output()
+    };
+    for command in [&["schema"], &["receipt"], lock] {
+        for out in [
+            ".env",
+            ".claude.json",
+            ".env.local",
+            "to-env",
+            "to-state",
+            ".ssh/new.json",
+            "alias/new.json",
+            "missing/../alias/new.json",
+            "dangling",
+            "dangling-twice",
+            "dangling-sub",
+        ] {
+            let output = run(command, out)?;
+            let case = format!("{command:?} --out {out}");
+            assert_eq!(output.status.code(), Some(2), "{case}");
+            let error: serde_json::Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(
+                json_get_str(&error, "code"),
+                Some("protected_target"),
+                "{case}"
+            );
+            assert_eq!(snapshot_tree(&home)?, before, "{case}");
+        }
+
+        // A dangling symlink to an ordinary path still works.
+        assert_eq!(run(command, "to-export")?.status.code(), Some(0));
+        fs::remove_file(home.join("export.json"))?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn pin_skill_to_lock(
     home: &Path,
