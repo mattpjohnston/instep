@@ -1,16 +1,28 @@
 //! Compare occurrences, not whole-file flags. A second match in a file with an
 //! existing warning still matters. Reports never contain the matched commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Match, Regex};
 use sha2::{Digest, Sha256};
 
 use crate::SecurityRule;
 
+/// Marks that can enclose a path with spaces. Only the first three are matched in pairs.
+const QUOTES: [char; 6] = ['"', '\'', '`', '“', '”', '‘'];
+
 pub(super) struct Patterns {
     text: [(SecurityRule, Regex); 3],
+    credential: Regex,
+    uses: [Regex; 4],
+    name: Regex,
+    spaced: Regex,
+    reader: Regex,
+    quoted: Regex,
+    opens: Regex,
+    closes: Regex,
+    word: Regex,
     hidden: Regex,
     mcp: Regex,
     command: Regex,
@@ -37,11 +49,55 @@ impl Patterns {
         ))?;
         let hidden =
             Regex::new(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\x{e0000}-\x{e007f}]")?;
+        let keychain = Regex::new(r"(?i)\bsecurity\s+find-generic-password\b|\bkeychain\b")?;
         let credential = Regex::new(concat!(
             r"(?ix)\bauth\.json\b|\.credentials\.json\b|\bantigravity-oauth-token\b|",
             r"\bmcp-auth\.json\b|\bsecrets\.json\b|\.envrc\b|\.(?:ssh|aws|gnupg|kube)[/\\]|",
-            r"\bsecurity\s+find-generic-password\b|\bkeychain\b",
+            r"/\.(?:ssh|aws|gnupg|kube)\b|\bid_(?:rsa|ed25519|ecdsa)\b|",
+            r"[\w*-]*\.(?:pem|p12|pfx)\b|(?:/[\w.-]*|\*)\.key\b",
         ))?;
+        // `.env` and `server.key` are also properties, filters, and selectors, so the next four
+        // patterns count them only where the text uses them as a file.
+        let name = r"\.env(?:[.-]?\w+)*";
+        // `.env/` is a directory, usually a Python virtual environment.
+        let env = format!(r"{name}\.?(?:$|[^\w/.-])");
+        let key = r"(?:server|client|private|tls|ssl|cert|ca)\.key\b";
+        let file = format!(r"(?:{env}|{key})");
+        // An argument of a command, with no pipe, redirect, or template before it. In the second
+        // group a quoted name is usually a search pattern or an exclusion, so it does not count.
+        let start = r#"(?:^|[\s;|&("'`/])"#;
+        let arguments = r"(?:\$\{\w+\}|[^|;&<>(){}])*";
+        let reader = "(?:source|cat|bat|head|tail|less|xxd|base64|strings|cp|mv|scp\
+            |curl|wget|openssl|gpg|dotenv|get-content|read|load|copy)";
+        let command = Regex::new(&format!(
+            r#"(?ix) {start} (?:
+                {reader} (?: [\s"'] {arguments} )? [\s"'`=@:] {file}
+              | (?: grep|rg|sed|awk|rsync|tar|zip ) \s {arguments} \s {file}
+            )"#,
+        ))?;
+        // A quoted argument of a call such as `readFileSync`, `load_dotenv`, or `Path`.
+        let call = Regex::new(&format!(
+            r#"(?ix) (?: \b(?:file|path) | (?:copy|dotenv|load|open|read)[\w.'")]* )
+                \( [^;]* ["'`] {file}"#,
+        ))?;
+        // A path or a redirect. `> .env` must end the command, because `.card > .envelope {` is a
+        // CSS selector.
+        let path = Regex::new(&format!(
+            r#"(?ix) (?: (?:^|[^/])/ | <\s* | >>\s* ) {env}
+              | \s>\s* {name} \s* (?: $ | [;&|)"'`] )"#,
+        ))?;
+        // `. .env` in a shell, or an `env_file` setting or option.
+        let setting = Regex::new(&format!(
+            r#"(?ix) {start} \.\s+ {env} | env[-_]?file ["']? [\s:=]+ ["'`]? {env}"#,
+        ))?;
+        let name = Regex::new(&format!(r"(?i)\B{env}|\b{key}"))?;
+        // The apostrophe in `don't` opens no quote.
+        let quoted = concat!(
+            r#""(?:\\.|[^"\\])*"|\\"[^"]*"|'(?:\\.|[^'\\])*'|`[^`]*`|"#,
+            r"\w+'(?:[dmst]|ll|re|ve)\b",
+        );
+        // A run up to the next whitespace that is neither quoted nor escaped.
+        let word = Regex::new(&format!(r"(?:{quoted}|\\\s|\S)+"))?;
         let runner = Regex::new(concat!(
             r"(?ix)\b(?:npx|pnpm\s+dlx|bunx)\s+[^|;\n&]*?@latest\b|",
             r"\b(?:[\w-]+\.)*(?:ngrok(?:-free)?(?:\.\w+)?|trycloudflare\.com|serveo\.net|localtunnel\.me)\b",
@@ -49,9 +105,19 @@ impl Patterns {
         Ok(Self {
             text: [
                 (SecurityRule::Sec003, pipe),
-                (SecurityRule::Sec006, credential),
+                (SecurityRule::Sec006, keychain),
                 (SecurityRule::Sec009, runner),
             ],
+            credential,
+            uses: [command, call, path, setting],
+            name,
+            spaced: Regex::new(r#"(?i)[/\\"'`]|\.(?:pem|p12|pfx|key)\b"#)?,
+            reader: Regex::new(&format!(r"(?i)^\W*{reader}\s"))?,
+            quoted: Regex::new(quoted)?,
+            // What can touch quotes that hold a whole path. Anything else is more of the path.
+            opens: Regex::new(r#"(?:^|(?:^|[^\\])(?:[\s(\[{<>;|&]|[\s"'`)\]}][,:=]))$"#)?,
+            closes: Regex::new(r#"^(?:$|[\s)\]}<>;|&]|[.,:!](?:$|[\s)\]}<])|[,:]["'`])"#)?,
+            word,
             hidden,
             mcp: Regex::new(r#"(?i)\b(?:mcp_?servers|hooks)\b["']?\s*[:=.\]]"#)?,
             tokens_jsonc: Regex::new(r#""(?:\\.|[^"\\])*"|(?:^|[^:])//.*|[{}]"#)?,
@@ -62,6 +128,84 @@ impl Patterns {
             args_key: Regex::new(r#"(?i)\bargs\b["']?\s*[:=]\s*"#)?,
         })
     }
+
+    /// The path of each credential reference in `line`, as written. Where the ends of a path are
+    /// unclear this takes more text, because a changed path must not compare equal.
+    fn credential_paths<'a>(&self, line: &'a str) -> Vec<&'a str> {
+        let uses = self.uses.iter().flat_map(|usage| usage.find_iter(line));
+        let files = uses.flat_map(|hit| {
+            let names = self.name.find_iter(hit.as_str());
+            names.map(move |name| hit.start() + name.start())
+        });
+        let credentials = self.credential.find_iter(line).map(|hit| hit.start());
+        let names: BTreeSet<_> = credentials.chain(files).collect();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        // A quote with no matched partner hides where a path with spaces starts.
+        if self.quoted.replace_all(line, "").contains(QUOTES) {
+            return vec![line.trim()];
+        }
+        let mut words = self.word.find_iter(line).peekable();
+        let mut quotes = self.quoted.find_iter(line).peekable();
+        let mut paths = Vec::new();
+        let mut end = 0;
+        for name in names {
+            if name < end {
+                continue;
+            }
+            while words.next_if(|word| word.end() <= name).is_some() {}
+            while quotes.next_if(|quote| quote.end() <= name).is_some() {}
+            let quote = quotes.peek().filter(|quote| quote.start() < name);
+            let found = quote.and_then(|quote| self.path_in_quotes(line, quote, name));
+            let word = words
+                .peek()
+                .map(|word| (word.end(), trim_path(word.as_str())));
+            let Some((path_end, path)) = found.or(word) else {
+                break;
+            };
+            end = path_end;
+            paths.push(path);
+        }
+        paths
+    }
+
+    /// Where the path around `name` ends in `quote`, and the path. `None` means that the quotes hold
+    /// only part of it, as in `"$DIR"/.env` or `old/".env"`.
+    fn path_in_quotes<'a>(
+        &self,
+        line: &'a str,
+        quote: &Match<'a>,
+        name: usize,
+    ) -> Option<(usize, &'a str)> {
+        let before = line.get(..quote.start())?;
+        let before = before.get(before.char_indices().nth_back(2).map_or(0, |(i, _)| i)..)?;
+        if !self.opens.is_match(before) || !self.closes.is_match(line.get(quote.end()..)?) {
+            return None;
+        }
+        let (_, rest) = quote.as_str().split_once(QUOTES)?;
+        let (text, _) = rest.rsplit_once(QUOTES)?;
+        let offset = quote.end() - rest.len();
+        // A name between other words, or after a command, is a path of its own. But a folder or a
+        // key file can have spaces before the part that protects it, so that text stays whole.
+        let (before, after) = text.split_at_checked(name - offset)?;
+        let start = before.len() - before.rsplit(char::is_whitespace).next()?.len();
+        let end = before.len() + after.split(char::is_whitespace).next()?.len();
+        let word = text.get(start..end)?;
+        let inside = start > 0 && end < text.len();
+        if !self.spaced.is_match(word) && (inside || self.reader.is_match(text)) {
+            return Some((offset + end, trim_path(word)));
+        }
+        Some((offset + text.len(), text))
+    }
+}
+
+/// Trim brackets and sentence punctuation, then the quotes inside them. A final `?` stays, because
+/// it can be a glob.
+fn trim_path(text: &str) -> &str {
+    let text = text.trim_start_matches(['(', '[', '{', '<', '>']);
+    let text = text.trim_end_matches([')', ']', '}', '>', '.', ',', ';', ':', '!']);
+    text.trim_matches(QUOTES)
 }
 
 #[derive(Default)]
@@ -297,6 +441,9 @@ impl Evidence {
             for hit in pattern.find_iter(line) {
                 self.record(*rule, hit.as_str());
             }
+        }
+        for path in patterns.credential_paths(line) {
+            self.record(SecurityRule::Sec006, path);
         }
         let allow_slash_comments = self.allow_slash_comments;
         if let Some(section) = self.mcp.section(patterns, line, allow_slash_comments) {
